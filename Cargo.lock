@@ -20,9 +20,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-runtime"
+version = "0.1.0"
+dependencies = [
+ "aegis-core",
+ "aegis-protocol",
+ "aegis-windows",
+ "serde_json",
+]
+
+[[package]]
 name = "aegis-windows"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "windows-sys",
 ]
 

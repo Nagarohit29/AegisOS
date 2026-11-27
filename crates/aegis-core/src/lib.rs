@@ -135,13 +135,23 @@ pub fn path_is_within_roots(target: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditPhase {
+    Authorization,
+    Execution,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub timestamp_unix_ms: u128,
     pub request_id: String,
     pub agent_id: String,
     pub capability: Capability,
+    pub phase: AuditPhase,
     pub decision: PolicyDecision,
+    /// Stable, non-sensitive outcome code; never include raw secrets or payloads.
+    pub outcome: Option<String>,
 }
 
 /// Append-only JSONL writer. ACLs and tamper-evidence are deployment concerns;
@@ -361,7 +371,9 @@ mod tests {
             request_id: "req-audit".into(),
             agent_id: "agent-test".into(),
             capability: Capability::SystemInfoRead,
+            phase: AuditPhase::Authorization,
             decision: PolicyDecision::Deny("test".into()),
+            outcome: None,
         };
         journal.append(&event).unwrap();
         journal.append(&event).unwrap();

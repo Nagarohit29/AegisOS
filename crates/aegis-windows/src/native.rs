@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::mem::size_of;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -37,7 +38,7 @@ fn last_error(operation: &'static str) -> WindowsAdapterError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemSnapshot {
     pub os_family: &'static str,
     pub architecture: &'static str,
@@ -93,7 +94,7 @@ impl Drop for SnapshotHandle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessEntry {
     pub process_id: u32,
     pub parent_process_id: u32,
@@ -101,7 +102,7 @@ pub struct ProcessEntry {
     pub executable_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessSnapshot {
     pub processes: Vec<ProcessEntry>,
     pub truncated: bool,
