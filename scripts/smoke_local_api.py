@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--port", type=int, default=37651)
     parser.add_argument("--expected-system-status", type=int, default=501)
+    parser.add_argument("--expect-process-list", action="store_true")
     args = parser.parse_args()
 
     enrollment_output = args.token_output.read_text()
@@ -68,8 +69,14 @@ def main():
         "operation": "process_list",
     })
     denied_status, denied_payload = request(url, denied_body, base_headers)
-    assert denied_status == 403, (denied_status, denied_payload)
-    assert denied_payload["error"]["code"] == "capability_not_granted"
+    if args.expect_process_list:
+        assert denied_status == 200 and denied_payload["status"] == "ok", (denied_status, denied_payload)
+        processes = denied_payload["data"]["processes"]
+        assert isinstance(processes, list) and len(processes) <= 4096
+        assert isinstance(denied_payload["data"]["truncated"], bool)
+    else:
+        assert denied_status == 403, (denied_status, denied_payload)
+        assert denied_payload["error"]["code"] == "capability_not_granted"
 
     bad_host = dict(base_headers)
     bad_host["Host"] = f"attacker.invalid:{args.port}"
@@ -104,7 +111,10 @@ def main():
 
     print("Local API smoke checks passed:")
     print("- bearer token authentication")
-    print("- policy denial for an ungranted capability")
+    if args.expect_process_list:
+        print("- native process-list operation and bounded response")
+    else:
+        print("- policy denial for an ungranted process-list capability")
     print("- loopback Host validation")
     print("- browser Origin rejection")
     print("- unauthenticated request rejection")
