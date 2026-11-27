@@ -6,31 +6,37 @@ AegisOS is a Windows-first, least-privilege control plane through which local an
 
 ## Current status
 
-**0.1.0 — foundation in development.** The initial crate implements policy primitives and an audit journal. It does not yet expose an agent network API, install a Windows service, or execute OS-changing operations.
+**0.1.0 — foundation in development.** The repository contains a default-deny policy engine, a versioned JSON agent protocol, an append-only audit journal, and read-only Windows system/process inspection functions. It does not yet expose an agent network server, install a Windows service, or execute system-changing operations.
 
 ## Safety model
 
 - Agents are untrusted requesters.
+- Agent identity is supplied by an authenticated transport, never trusted from request JSON.
 - Capabilities are typed and denied by default.
 - The policy engine decides whether a request is permitted.
-- The core does not provide arbitrary shell execution.
-- Persistent background operation is opt-in and is not configured by this repository setup.
-- Remote access is disabled until an authenticated transport and identity model are implemented.
+- The project does not provide arbitrary shell execution.
+- Persistent background operation is opt-in and is not configured by this repository.
+- Remote access remains disabled until an authenticated transport and identity model are implemented.
 - Read-only operations are implemented before write or administrative operations.
 
 ## Workspace
 
-- `crates/aegis-core` — policy, request types, path scope checks, and audit journal.
+- `crates/aegis-core` — capability policy, agent registration/revocation, path scope preflight, and audit journal.
+- `crates/aegis-protocol` — versioned JSON request/response contract; binds requests to transport-authenticated agent identity.
+- `crates/aegis-windows` — on-demand, read-only Windows system and process metadata adapter.
 
-## Build
+## Build and test
 
-Install the Rust stable toolchain and the Windows C++ build prerequisites for the MSVC target, then run:
+Install the Rust stable toolchain, Visual Studio C++ build tools, and a Windows SDK for native MSVC builds.
 
 ```powershell
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The Windows adapter is compile-checked against the Windows MSVC target. Native Windows execution tests must run on a Windows host with the Windows SDK installed.
 
 ## Documentation
 

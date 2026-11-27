@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aegis-core"]
+members = ["crates/aegis-core", "crates/aegis-windows", "crates/aegis-protocol"]
 resolver = "2"
 
 [workspace.package]
