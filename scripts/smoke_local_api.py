@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--store-dir", required=True, type=Path)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--port", type=int, default=37651)
+    parser.add_argument("--expected-system-status", type=int, default=501)
     args = parser.parse_args()
 
     enrollment_output = args.token_output.read_text()
@@ -55,10 +56,11 @@ def main():
     }
 
     status, payload = request(url, body, base_headers)
-    # This smoke test runs under WSL/Linux; the Windows-only platform adapter
-    # correctly reports unsupported_platform after successful auth/policy.
-    assert status == 501, (status, payload)
-    assert payload["error"]["code"] == "unsupported_platform"
+    assert status == args.expected_system_status, (status, payload)
+    if status == 501:
+        assert payload["error"]["code"] == "unsupported_platform"
+    else:
+        assert payload["status"] == "ok" and isinstance(payload.get("data"), dict), payload
 
     denied_body = json.dumps({
         "api_version": 1,
@@ -84,7 +86,10 @@ def main():
     # Revoke through the real CLI and verify the running gateway reloads the
     # credential store on the next request without needing a restart.
     env = os.environ.copy()
-    env["XDG_DATA_HOME"] = str(args.store_dir.parent.parent)
+    if os.name == "nt":
+        env["LOCALAPPDATA"] = str(args.store_dir.parent.parent)
+    else:
+        env["XDG_DATA_HOME"] = str(args.store_dir.parent.parent)
     revoked = subprocess.run(
         [str(args.cli), "agent", "revoke", agent_id],
         input=f"REVOKE {agent_id}\n",

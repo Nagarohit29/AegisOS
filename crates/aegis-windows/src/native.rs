@@ -54,8 +54,10 @@ pub fn system_snapshot() -> Result<SystemSnapshot, WindowsAdapterError> {
     let mut system_info = SYSTEM_INFO::default();
     unsafe { GetNativeSystemInfo(&mut system_info) };
 
-    let mut memory = MEMORYSTATUSEX::default();
-    memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
         return Err(last_error("GlobalMemoryStatusEx"));
     }
@@ -118,8 +120,10 @@ pub fn process_snapshot() -> Result<ProcessSnapshot, WindowsAdapterError> {
     }
     let handle = SnapshotHandle(raw);
 
-    let mut entry = PROCESSENTRY32W::default();
-    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
 
     if unsafe { Process32FirstW(handle.0, &mut entry) } == 0 {
         return Err(last_error("Process32FirstW"));

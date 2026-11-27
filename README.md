@@ -89,7 +89,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The Windows adapter and Windows-only tests are compile-checked against the Windows MSVC target. Native Windows runtime tests and installer packaging still require a Windows SDK on the development host.
+Native Windows verification has been completed on Windows 11 with Visual Studio 2022 and Windows SDK 10.0.26100.0: workspace checks, the full native test suite (including Windows adapter tests), Clippy with warnings denied, and optimized release binaries all pass. The local API smoke test also exercises live Windows system information and process enumeration. Installer packaging remains future work.
 
 ## Documentation
 
