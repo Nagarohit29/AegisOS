@@ -8,7 +8,16 @@ rust-version.workspace = true
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 aegis-protocol = { path = "../aegis-protocol" }
+serde.workspace = true
 serde_json.workspace = true
+getrandom = "0.3"
+sha2 = "0.10"
+subtle = "2.6"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 aegis-windows = { path = "../aegis-windows" }

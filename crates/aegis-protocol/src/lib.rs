@@ -40,6 +40,7 @@ impl AgentOperation {
 pub struct AgentRequest {
     pub api_version: u16,
     pub request_id: String,
+    #[serde(flatten)]
     pub operation: AgentOperation,
 }
 

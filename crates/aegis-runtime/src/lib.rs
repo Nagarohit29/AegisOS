@@ -1,7 +1,10 @@
 //! Request dispatcher joining transport-authenticated identity, policy,
 //! platform read-only capabilities, and the audit journal.
 //!
-//! This crate contains no listener, service installation, or auto-start logic.
+//! This crate contains no service installation or auto-start logic.
+
+pub mod agent_store;
+pub mod http_server;
 
 use aegis_core::{
     AgentId, AgentPolicy, AuditEvent, AuditJournal, AuditPhase, Capability, PolicyDecision,
