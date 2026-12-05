@@ -132,7 +132,13 @@ fn run() -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (service, verify, config);
+        let _ = (
+            service,
+            verify,
+            config.data_dir,
+            config.client_sid,
+            config.pipe_name,
+        );
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "the audit broker requires Windows",
