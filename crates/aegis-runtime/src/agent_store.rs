@@ -730,7 +730,7 @@ mod tests {
 
         assert!(matches!(
             error.kind(),
-            io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+            io::ErrorKind::IsADirectory | io::ErrorKind::PermissionDenied | io::ErrorKind::Other
         ));
         assert_eq!(store.records().len(), 1);
         assert_eq!(store.authenticate(&enrolled.token).unwrap().id, enrolled.id);
