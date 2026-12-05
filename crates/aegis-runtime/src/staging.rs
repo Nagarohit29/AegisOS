@@ -637,6 +637,7 @@ pub(crate) fn secure_path(path: &Path, sid: &str, directory: bool) -> io::Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let _ = sid;
         fs::set_permissions(
             path,
             fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 }),

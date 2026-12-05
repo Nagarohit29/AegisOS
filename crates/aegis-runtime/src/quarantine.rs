@@ -413,7 +413,9 @@ impl QuarantineStore {
 }
 
 fn rename_payload(source: &Path, destination: &Path) -> Result<(), QuarantineError> {
+    #[cfg(windows)]
     let parent = destination.parent().ok_or(QuarantineError::InvalidPath)?;
+    #[cfg(windows)]
     let name = destination
         .file_name()
         .ok_or(QuarantineError::InvalidPath)?;

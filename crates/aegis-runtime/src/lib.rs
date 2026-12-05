@@ -25,10 +25,12 @@ use crate::mutation_transaction::{
 use crate::quarantine::{QuarantineError, QuarantineStore};
 use crate::request_context::AuthenticatedRequestContext;
 use crate::staging::{StageError, StageStore};
+#[cfg(windows)]
+use aegis_core::MutationPlatform;
 use aegis_core::{
     AgentId, AgentPolicy, AuditEvent, AuditJournal, AuditPhase, AuditSink, Capability,
     FilesystemMutationAction, FilesystemPreviewAction, MutationPathIdentity, MutationPlan,
-    MutationPlatform, PolicyDecision, PolicyEngine, now_unix_ms,
+    PolicyDecision, PolicyEngine, now_unix_ms,
 };
 use aegis_protocol::{AgentOperation, AgentRequest, AgentResponse, RequestValidationError};
 use serde_json::Value;

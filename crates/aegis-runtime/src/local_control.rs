@@ -1,18 +1,25 @@
 use crate::approval_store::ApprovalBinding;
 use crate::mutation_session::MutationSessionStore;
+#[cfg(windows)]
 use aegis_core::now_unix_ms;
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(windows)]
+use std::io::{Read, Write};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(windows)]
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_CONTROL_PIPE_NAME: &str = r"\\.\pipe\AegisOS.Control.v1";
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
 const CONTROL_PROTOCOL_VERSION: u8 = 1;
+#[cfg(windows)]
 const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
 const ACK_BYTE: u8 = 0xA6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Vec<u8>, FrameError> {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(windows)]
 struct ActivateRequest {
     version: u8,
     approval_id: String,
@@ -81,6 +89,7 @@ impl ControlResponse {
         }
     }
 
+    #[cfg(windows)]
     fn failure(error: &str) -> Self {
         Self {
             ok: false,
