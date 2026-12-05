@@ -1,16 +1,26 @@
 //! Authenticated append-only local named-pipe protocol.
+#[cfg(windows)]
 use crate::AuditStore;
 use aegis_core::{AuditEvent, AuditSink};
+#[cfg(windows)]
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(windows)]
+use std::io::{Read, Write};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\AegisOS.Audit.v1";
+#[cfg(windows)]
 const PROTOCOL_VERSION: u8 = 1;
+#[cfg(windows)]
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
 const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
 const ACK_BYTE: u8 = 0xA5;
 
+#[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppendRequest {
@@ -18,6 +28,7 @@ struct AppendRequest {
     event: AuditEvent,
 }
 
+#[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppendResponse {
@@ -27,13 +38,22 @@ struct AppendResponse {
 }
 
 pub struct BrokerAuditClient {
+    #[cfg(windows)]
     pipe_name: String,
 }
 
 impl BrokerAuditClient {
     pub fn new(pipe_name: impl Into<String>) -> Self {
-        Self {
-            pipe_name: pipe_name.into(),
+        #[cfg(windows)]
+        {
+            Self {
+                pipe_name: pipe_name.into(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pipe_name.into();
+            Self {}
         }
     }
 
@@ -427,6 +447,7 @@ fn write_response(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn is_fatal_client_error(error: &io::Error) -> bool {
     error
         .to_string()
