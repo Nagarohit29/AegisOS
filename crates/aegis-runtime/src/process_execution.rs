@@ -3,11 +3,32 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Default)]
+pub struct ProcessCancellation {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ProcessCancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Clone)]
 pub struct ProcessSpec {
@@ -70,6 +91,13 @@ impl ProcessSpec {
     }
 
     pub fn run(&self) -> Result<ProcessResult, ProcessExecutionError> {
+        self.run_with_cancellation(&ProcessCancellation::default())
+    }
+
+    pub fn run_with_cancellation(
+        &self,
+        cancellation: &ProcessCancellation,
+    ) -> Result<ProcessResult, ProcessExecutionError> {
         self.validate()?;
 
         let secret_values = self
@@ -95,6 +123,7 @@ impl ProcessSpec {
         let mut child = command
             .spawn()
             .map_err(|error| ProcessExecutionError::Spawn(error.to_string()))?;
+        let process_id = child.id();
         let stdout = child
             .stdout
             .take()
@@ -109,7 +138,13 @@ impl ProcessSpec {
 
         let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
+        let mut cancelled = false;
         loop {
+            if cancellation.is_cancelled() {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
             if child
                 .try_wait()
                 .map_err(|error| ProcessExecutionError::Io(error.to_string()))?
@@ -138,9 +173,11 @@ impl ProcessSpec {
             .map_err(|error| ProcessExecutionError::Io(error.to_string()))?;
         let truncated = stdout.truncated || stderr.truncated;
         Ok(ProcessResult {
+            process_id,
             exit_code: status.code(),
-            success: !timed_out && status.success(),
+            success: !timed_out && !cancelled && status.success(),
             timed_out,
+            cancelled,
             output_truncated: truncated,
             stdout: redact_output(&stdout.text, &secret_values),
             stderr: redact_output(&stderr.text, &secret_values),
@@ -162,9 +199,11 @@ pub enum ProcessExecutionError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessResult {
+    pub process_id: u32,
     pub exit_code: Option<i32>,
     pub success: bool,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub output_truncated: bool,
     pub stdout: String,
     pub stderr: String,
@@ -286,5 +325,41 @@ mod tests {
         assert!(result.stdout.contains("[REDACTED]"));
         assert!(!result.stdout.contains("process-only-secret"));
         assert!(std::env::var_os("AEGIS_SECRET").is_none());
+        assert!(result.process_id > 0);
+        assert!(!result.cancelled);
+    }
+
+    #[test]
+    fn cancellation_stops_a_running_child() {
+        let executable = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("ComSpec").unwrap())
+        } else {
+            PathBuf::from("/bin/sh")
+        };
+        let args = if cfg!(windows) {
+            vec![
+                "/d".into(),
+                "/c".into(),
+                "ping 127.0.0.1 -n 10 > nul".into(),
+            ]
+        } else {
+            vec!["-c".into(), "sleep 10".into()]
+        };
+        let spec = ProcessSpec {
+            executable,
+            args,
+            working_directory: None,
+            environment: EnvironmentOverlay::default(),
+            timeout: Duration::from_secs(30),
+            output_limit_bytes: 1024,
+        };
+        let cancellation = ProcessCancellation::new();
+        let worker_cancellation = cancellation.clone();
+        let worker = std::thread::spawn(move || spec.run_with_cancellation(&worker_cancellation));
+        std::thread::sleep(Duration::from_millis(100));
+        cancellation.cancel();
+        let result = worker.join().unwrap().unwrap();
+        assert!(result.cancelled);
+        assert!(!result.timed_out);
     }
 }
