@@ -1,5 +1,8 @@
+#[cfg(windows)]
 use aegis_audit::AuditStore;
-use aegis_audit::pipe::{DEFAULT_PIPE_NAME, serve_named_pipe};
+use aegis_audit::pipe::DEFAULT_PIPE_NAME;
+#[cfg(windows)]
+use aegis_audit::pipe::serve_named_pipe;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
