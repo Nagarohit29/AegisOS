@@ -13,6 +13,8 @@ pub mod mutation_transaction;
 pub mod process_execution;
 pub mod quarantine;
 pub mod request_context;
+pub mod session_agent;
+pub mod session_context;
 pub mod staging;
 
 use crate::approval_store::PreviewReceipt;
@@ -24,6 +26,7 @@ use crate::mutation_transaction::{
 };
 use crate::quarantine::{QuarantineError, QuarantineStore};
 use crate::request_context::AuthenticatedRequestContext;
+use crate::session_context::SessionContext;
 use crate::staging::{StageError, StageStore};
 #[cfg(windows)]
 use aegis_core::MutationPlatform;
@@ -407,6 +410,14 @@ impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
         }
 
         response
+    }
+
+    pub fn dispatch_with_session(
+        &self,
+        session: SessionContext,
+        request: AgentRequest,
+    ) -> AgentResponse {
+        self.dispatch_with_context(session.request_context().clone(), request)
     }
 
     fn execute_mutation(

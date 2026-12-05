@@ -2,6 +2,7 @@ use crate::agent_store::AgentStore;
 use crate::approval_store::ApprovalStore;
 use crate::local_control;
 use crate::mutation_session::MutationSessionStore;
+use crate::session_context::SessionContext;
 use crate::{ControlPlane, NativeWindowsPlatform};
 use aegis_audit::pipe::{BrokerAuditClient, DEFAULT_PIPE_NAME};
 use aegis_protocol::{AgentRequest, AgentResponse, ResponseStatus};
@@ -31,6 +32,12 @@ const MAX_REQUESTS_PER_WINDOW: u16 = 60;
 const MAX_GLOBAL_REQUESTS_PER_WINDOW: u16 = 600;
 pub const DEFAULT_LOCAL_PORT: u16 = 37_651;
 
+#[derive(Clone)]
+struct GatewaySession {
+    sid: String,
+    session_id: u32,
+}
+
 /// Start a foreground, single-runtime-thread, loopback-only server. The async
 /// listener blocks without polling; no service or auto-start configuration is
 /// installed and no LAN interface is opened.
@@ -38,12 +45,16 @@ pub fn serve_local(port: u16) -> io::Result<()> {
     let store_directory = AgentStore::default_directory()?;
     let _store = AgentStore::load(&store_directory)?;
     let approval_directory = ApprovalStore::default_directory()?;
-    let gateway_sid = local_control::current_process_sid()?;
+    let gateway_session = GatewaySession {
+        sid: local_control::current_process_sid()?,
+        session_id: local_control::current_process_session_id()?,
+    };
     let mutation_sessions = Arc::new(MutationSessionStore::new(
         approval_directory,
-        gateway_sid.clone(),
+        gateway_session.sid.clone(),
     )?);
-    let control_server = local_control::start(Arc::clone(&mutation_sessions), gateway_sid)?;
+    let control_server =
+        local_control::start(Arc::clone(&mutation_sessions), gateway_session.sid.clone())?;
     let audit_client = BrokerAuditClient::new(DEFAULT_PIPE_NAME);
     audit_client.check_available()?;
     let audit_pipe_name = DEFAULT_PIPE_NAME.to_owned();
@@ -67,11 +78,13 @@ pub fn serve_local(port: u16) -> io::Result<()> {
 
             let store_directory = store_directory.clone();
             let audit_pipe_name = audit_pipe_name.clone();
+            let gateway_session = gateway_session.clone();
             let mutation_sessions = Arc::clone(&mutation_sessions);
             let rate_limiter = Arc::clone(&rate_limiter);
             let service = service_fn(move |request| {
                 let store_directory = store_directory.clone();
                 let audit_pipe_name = audit_pipe_name.clone();
+                let gateway_session = gateway_session.clone();
                 let mutation_sessions = Arc::clone(&mutation_sessions);
                 let rate_limiter = Arc::clone(&rate_limiter);
                 async move {
@@ -81,6 +94,7 @@ pub fn serve_local(port: u16) -> io::Result<()> {
                             port,
                             &store_directory,
                             &audit_pipe_name,
+                            &gateway_session,
                             &mutation_sessions,
                             &rate_limiter,
                         )
@@ -110,6 +124,7 @@ async fn route_request(
     port: u16,
     store_directory: &Path,
     audit_pipe_name: &str,
+    gateway_session: &GatewaySession,
     mutation_sessions: &Arc<MutationSessionStore>,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
 ) -> Response<Full<Bytes>> {
@@ -304,7 +319,21 @@ async fn route_request(
         NativeWindowsPlatform,
         Arc::clone(mutation_sessions),
     );
-    let result = plane.dispatch(agent_id, agent_request);
+    let session = match SessionContext::for_process(
+        agent_id,
+        gateway_session.sid.clone(),
+        gateway_session.session_id,
+        "AegisAgentService",
+    ) {
+        Ok(session) => session,
+        Err(_) => {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                AgentResponse::failure(unknown_id, "session_context_unavailable"),
+            );
+        }
+    };
+    let result = plane.dispatch_with_session(session, agent_request);
     let status = match result.status {
         ResponseStatus::Ok => StatusCode::OK,
         ResponseStatus::Denied => StatusCode::FORBIDDEN,

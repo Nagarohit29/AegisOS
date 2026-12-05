@@ -252,6 +252,40 @@ pub fn current_process_sid() -> io::Result<String> {
     result
 }
 
+#[cfg(windows)]
+pub fn current_process_session_id() -> io::Result<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    let mut session_id = 0_u32;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(session_id)
+}
+
+#[cfg(not(windows))]
+pub fn current_process_session_id() -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows process session is unavailable on this platform",
+    ))
+}
+
+fn validate_local_peer_identity(expected_sid: &str, peer_sid: Option<&str>) -> io::Result<()> {
+    match peer_sid {
+        Some(peer_sid) if peer_sid == expected_sid => Ok(()),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local peer SID does not match the configured identity",
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local peer identity is unavailable",
+        )),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn current_process_sid() -> io::Result<String> {
     Err(io::Error::new(
@@ -365,7 +399,7 @@ fn handle_client(
     stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     let client_sid = named_pipe_client_sid(handle)?;
-    if client_sid != gateway_sid {
+    if validate_local_peer_identity(gateway_sid, Some(&client_sid)).is_err() {
         let _ = write_control_response(
             handle,
             &ControlResponse::failure("control_client_sid_mismatch"),
@@ -622,6 +656,13 @@ fn token_to_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_peer_identity_rejects_missing_or_mismatched_sid() {
+        assert!(validate_local_peer_identity("S-1-5-21-100", None).is_err());
+        assert!(validate_local_peer_identity("S-1-5-21-100", Some("S-1-5-21-200")).is_err());
+        assert!(validate_local_peer_identity("S-1-5-21-100", Some("S-1-5-21-100")).is_ok());
+    }
 
     #[test]
     fn control_frames_reject_zero_oversized_and_truncated_payloads() {
