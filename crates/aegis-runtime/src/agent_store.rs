@@ -3,11 +3,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
 const MAX_ENROLLED_AGENTS: usize = 64;
+const MAX_AGENT_RECORD_BYTES: usize = 16 * 1024;
+const MAX_FILESYSTEM_ROOTS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnrollmentFault {
+    None,
+    AfterTempCreate,
+    DuringWrite,
+    BeforeRename,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -16,7 +26,7 @@ pub struct AgentRecord {
     pub enabled: bool,
     pub capabilities: Vec<Capability>,
     #[serde(default)]
-    filesystem_roots: Vec<PathBuf>,
+    pub filesystem_roots: Vec<PathBuf>,
     token_hash_hex: String,
 }
 
@@ -83,8 +93,21 @@ impl AgentStore {
                 ));
             }
 
-            let record: AgentRecord =
-                serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+            // Bound disk input before parsing so a malformed local record cannot
+            // force an unbounded allocation during gateway startup or auth.
+            let mut bytes = Vec::with_capacity(MAX_AGENT_RECORD_BYTES);
+            OpenOptions::new()
+                .read(true)
+                .open(&path)?
+                .take((MAX_AGENT_RECORD_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_AGENT_RECORD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "agent record exceeds the maximum size",
+                ));
+            }
+            let record: AgentRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             let stem = path
                 .file_stem()
                 .and_then(|v| v.to_str())
@@ -122,6 +145,40 @@ impl AgentStore {
         name: &str,
         capabilities: &[Capability],
     ) -> io::Result<EnrolledAgent> {
+        self.create_agent_with_roots(name, capabilities, &[])
+    }
+
+    pub fn create_agent_with_roots(
+        &mut self,
+        name: &str,
+        capabilities: &[Capability],
+        filesystem_roots: &[PathBuf],
+    ) -> io::Result<EnrolledAgent> {
+        self.create_agent_with_fault_and_roots(
+            name,
+            capabilities,
+            filesystem_roots,
+            EnrollmentFault::None,
+        )
+    }
+
+    #[cfg(test)]
+    fn create_agent_with_fault(
+        &mut self,
+        name: &str,
+        capabilities: &[Capability],
+        fault: EnrollmentFault,
+    ) -> io::Result<EnrolledAgent> {
+        self.create_agent_with_fault_and_roots(name, capabilities, &[], fault)
+    }
+
+    fn create_agent_with_fault_and_roots(
+        &mut self,
+        name: &str,
+        capabilities: &[Capability],
+        filesystem_roots: &[PathBuf],
+        fault: EnrollmentFault,
+    ) -> io::Result<EnrolledAgent> {
         let name = name.trim();
         if self.records.len() >= MAX_ENROLLED_AGENTS {
             return Err(io::Error::new(
@@ -144,7 +201,10 @@ impl AgentStore {
         if capabilities.iter().any(|cap| {
             !matches!(
                 cap,
-                Capability::SystemInfoRead | Capability::ProcessListRead
+                Capability::SystemInfoRead
+                    | Capability::ProcessListRead
+                    | Capability::FileMetadataRead
+                    | Capability::FilePreviewRead
             )
         }) {
             return Err(io::Error::new(
@@ -153,6 +213,7 @@ impl AgentStore {
             ));
         }
 
+        let filesystem_roots = validate_filesystem_roots(capabilities, filesystem_roots)?;
         let capabilities = capabilities
             .iter()
             .copied()
@@ -165,7 +226,7 @@ impl AgentStore {
             name: name.to_owned(),
             enabled: true,
             capabilities,
-            filesystem_roots: Vec::new(),
+            filesystem_roots,
             token_hash_hex,
         };
 
@@ -177,21 +238,39 @@ impl AgentStore {
             ));
         }
         let temp_path = self.directory.join(format!(".{id}.tmp"));
+        let mut temp_created = false;
         let write_result = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp_path)?;
+            temp_created = true;
+            if fault == EnrollmentFault::AfterTempCreate {
+                return Err(io::Error::other("injected failure after temp creation"));
+            }
+            if fault == EnrollmentFault::DuringWrite {
+                file.write_all(b"{")?;
+                return Err(io::Error::other(
+                    "injected disk-full during enrollment write",
+                ));
+            }
             serde_json::to_writer(&mut file, &record).map_err(io::Error::other)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             set_private_file_permissions(&temp_path)?;
+            if fault == EnrollmentFault::BeforeRename {
+                return Err(io::Error::other("injected enrollment rename failure"));
+            }
             fs::rename(&temp_path, &final_path)?;
             Ok::<(), io::Error>(())
         })();
 
         if let Err(error) = write_result {
-            let _ = fs::remove_file(&temp_path);
+            // Never remove a pre-existing temp path when create_new itself
+            // failed. Cleanup is limited to the file created by this attempt.
+            if temp_created {
+                let _ = fs::remove_file(&temp_path);
+            }
             return Err(error);
         }
 
@@ -257,6 +336,49 @@ impl AgentStore {
     }
 }
 
+fn validate_filesystem_roots(
+    capabilities: &[Capability],
+    roots: &[PathBuf],
+) -> io::Result<Vec<PathBuf>> {
+    let has_filesystem_capability = capabilities.contains(&Capability::FileMetadataRead)
+        || capabilities.contains(&Capability::FilePreviewRead);
+    if roots.len() > MAX_FILESYSTEM_ROOTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many filesystem roots",
+        ));
+    }
+    if has_filesystem_capability != !roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "filesystem capability requires approved filesystem roots",
+        ));
+    }
+
+    let mut canonical_roots = roots
+        .iter()
+        .map(|root| {
+            if !root.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "filesystem roots must be absolute",
+                ));
+            }
+            let canonical = fs::canonicalize(root)?;
+            if !canonical.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "filesystem roots must be directories",
+                ));
+            }
+            Ok(canonical)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    canonical_roots.sort();
+    canonical_roots.dedup();
+    Ok(canonical_roots)
+}
+
 fn generate_credentials() -> io::Result<(String, String, String)> {
     let mut id_bytes = [0u8; 16];
     let mut token_bytes = [0u8; 32];
@@ -304,17 +426,22 @@ fn is_valid_id(value: &str) -> bool {
 }
 
 fn validate_record(record: &AgentRecord) -> io::Result<()> {
-    if !is_valid_id(&record.id)
+    let roots = validate_filesystem_roots(&record.capabilities, &record.filesystem_roots)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid filesystem roots"))?;
+    if roots != record.filesystem_roots
+        || !is_valid_id(&record.id)
         || record.name.trim().is_empty()
         || record.name.len() > 64
         || record.name.chars().any(char::is_control)
         || decode_hex_32(&record.token_hash_hex).is_none()
-        || !record.filesystem_roots.is_empty()
         || record.capabilities.is_empty()
         || record.capabilities.iter().any(|cap| {
             !matches!(
                 cap,
-                Capability::SystemInfoRead | Capability::ProcessListRead
+                Capability::SystemInfoRead
+                    | Capability::ProcessListRead
+                    | Capability::FileMetadataRead
+                    | Capability::FilePreviewRead
             )
         })
     {
@@ -395,6 +522,172 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_oversized_agent_records_before_parsing() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let oversized = format!("{{\"padding\":\"{}\"}}", "x".repeat(MAX_AGENT_RECORD_BYTES));
+        fs::write(dir.join("oversized.json"), oversized).unwrap();
+
+        let result = AgentStore::load(&dir);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_malformed_agent_json() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("malformed.json"), "{").unwrap();
+
+        assert!(AgentStore::load(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_recovers_from_interrupted_enrollment_temp_file() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a crash while the atomic enrollment temp file is incomplete.
+        fs::write(
+            dir.join(".0123456789abcdef0123456789abcdef.tmp"),
+            b"{\"id\":\"incomplete\"",
+        )
+        .unwrap();
+
+        let mut store = AgentStore::load(&dir).unwrap();
+        assert!(store.records().is_empty());
+
+        let enrolled = store
+            .create_agent("Recovery Test", &[Capability::SystemInfoRead])
+            .unwrap();
+        drop(store);
+
+        // Only the atomically renamed, complete JSON record is loaded after restart.
+        let restarted = AgentStore::load(&dir).unwrap();
+        assert_eq!(restarted.records().len(), 1);
+        assert_eq!(restarted.records()[0].id, enrolled.id);
+        assert_eq!(
+            restarted.authenticate(&enrolled.token).unwrap().id,
+            enrolled.id
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enrollment_write_and_rename_failures_leave_no_partial_record() {
+        for fault in [
+            EnrollmentFault::AfterTempCreate,
+            EnrollmentFault::DuringWrite,
+            EnrollmentFault::BeforeRename,
+        ] {
+            let dir = temp_dir();
+            let mut store = AgentStore::load(&dir).unwrap();
+            let result = store.create_agent_with_fault(
+                "Injected Enrollment Failure",
+                &[Capability::SystemInfoRead],
+                fault,
+            );
+            assert!(result.is_err());
+            assert!(store.records().is_empty());
+            assert!(fs::read_dir(&dir).unwrap().next().is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn load_rejects_agent_record_id_path_mismatch() {
+        let dir = temp_dir();
+        let mut store = AgentStore::load(&dir).unwrap();
+        let enrolled = store
+            .create_agent("Path Mismatch", &[Capability::SystemInfoRead])
+            .unwrap();
+        fs::rename(
+            dir.join(format!("{}.json", enrolled.id)),
+            dir.join("00000000000000000000000000000000.json"),
+        )
+        .unwrap();
+
+        assert!(AgentStore::load(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_tampered_unimplemented_capability() {
+        let dir = temp_dir();
+        let mut store = AgentStore::load(&dir).unwrap();
+        let enrolled = store
+            .create_agent("Tampered Capability", &[Capability::SystemInfoRead])
+            .unwrap();
+        let record_path = dir.join(format!("{}.json", enrolled.id));
+        let record = fs::read_to_string(&record_path).unwrap();
+        fs::write(
+            &record_path,
+            record.replace("system_info_read", "file_metadata_read"),
+        )
+        .unwrap();
+
+        assert!(AgentStore::load(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enrollment_accepts_file_metadata_with_existing_directory_root() {
+        let dir = temp_dir();
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let mut store = AgentStore::load(&dir).unwrap();
+
+        let enrolled = store
+            .create_agent_with_roots(
+                "Metadata Capability",
+                &[Capability::FileMetadataRead],
+                std::slice::from_ref(&root),
+            )
+            .unwrap();
+        drop(store);
+
+        let restarted = AgentStore::load(&dir).unwrap();
+        assert_eq!(restarted.records().len(), 1);
+        assert_eq!(
+            restarted.records()[0].filesystem_roots,
+            vec![fs::canonicalize(&root).unwrap()]
+        );
+        assert_eq!(
+            restarted.authenticate(&enrolled.token).unwrap().id,
+            enrolled.id
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enrollment_accepts_file_preview_with_existing_directory_root() {
+        let dir = temp_dir();
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let mut store = AgentStore::load(&dir).unwrap();
+
+        let enrolled = store
+            .create_agent_with_roots(
+                "Preview Capability",
+                &[Capability::FilePreviewRead],
+                std::slice::from_ref(&root),
+            )
+            .unwrap();
+        assert_eq!(
+            store.records()[0].filesystem_roots,
+            vec![fs::canonicalize(&root).unwrap()]
+        );
+        assert_eq!(store.authenticate(&enrolled.token).unwrap().id, enrolled.id);
+
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn enrollment_rejects_unimplemented_capabilities() {
         let dir = temp_dir();
         let mut store = AgentStore::load(&dir).unwrap();
@@ -404,6 +697,43 @@ mod tests {
                 .is_err()
         );
         assert!(store.records().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enrollment_rejects_file_mutation_capability() {
+        let dir = temp_dir();
+        let mut store = AgentStore::load(&dir).unwrap();
+        assert!(
+            store
+                .create_agent("Mutation Capability", &[Capability::FileMutation])
+                .is_err()
+        );
+        assert!(store.records().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_revocation_keeps_in_memory_credential_usable() {
+        let dir = temp_dir();
+        let mut store = AgentStore::load(&dir).unwrap();
+        let enrolled = store
+            .create_agent("Revocation Failure", &[Capability::SystemInfoRead])
+            .unwrap();
+        let record_path = dir.join(format!("{}.json", enrolled.id));
+
+        // Simulate a filesystem object that cannot be removed as a file. The
+        // failed delete must not silently revoke only the in-memory copy.
+        fs::remove_file(&record_path).unwrap();
+        fs::create_dir(&record_path).unwrap();
+        let error = store.revoke_agent(&enrolled.id).unwrap_err();
+
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+        ));
+        assert_eq!(store.records().len(), 1);
+        assert_eq!(store.authenticate(&enrolled.token).unwrap().id, enrolled.id);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -420,6 +750,9 @@ mod tests {
             agent_id: enrolled.id,
             capability: Capability::SystemInfoRead,
             target: None,
+            destination: None,
+            preview_action: None,
+            mutation_action: None,
         };
         assert!(engine.evaluate(&request).is_allowed());
         fs::remove_dir_all(dir).unwrap();

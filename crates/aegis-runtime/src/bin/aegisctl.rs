@@ -1,7 +1,15 @@
-use aegis_core::Capability;
+use aegis_core::{Capability, now_unix_ms};
 use aegis_runtime::agent_store::AgentStore;
-use std::io::{self, Write};
-use std::process::ExitCode;
+use aegis_runtime::approval_store::{
+    ApprovalBinding, ApprovalScope, ApprovalStore, PreviewReceipt,
+};
+use aegis_runtime::local_control::{self, DEFAULT_CONTROL_PIPE_NAME};
+use aegis_runtime::quarantine::{QuarantineState, QuarantineStore};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use zeroize::Zeroizing;
 
 fn main() -> ExitCode {
     match run() {
@@ -27,11 +35,104 @@ fn run() -> io::Result<()> {
             })?;
             revoke_agent(&id)
         }
+        (Some("approval"), Some("issue")) => match args.next().as_deref() {
+            None => issue_approval_interactive(),
+            Some("--preview-file") => {
+                let path = args.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Usage: aegisctl approval issue --preview-file <path>",
+                    )
+                })?;
+                if args.next().is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Usage: aegisctl approval issue --preview-file <path>",
+                    ));
+                }
+                issue_approval_from_file(&path)
+            }
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: aegisctl approval issue [--preview-file <path>]",
+            )),
+        },
+        (Some("approval"), Some("activate")) => {
+            let id = args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl approval activate <approval-id>",
+                )
+            })?;
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl approval activate <approval-id>",
+                ));
+            }
+            activate_approval(&id)
+        }
+        (Some("approval"), Some("list")) => list_approvals(),
+        (Some("approval"), Some("revoke")) => {
+            let id = args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl approval revoke <approval-id>",
+                )
+            })?;
+            revoke_approval(&id)
+        }
+        (Some("quarantine"), Some("status")) => {
+            let id = args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl quarantine status <operation-id>",
+                )
+            })?;
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl quarantine status <operation-id>",
+                ));
+            }
+            quarantine_status(&id)
+        }
+        (Some("quarantine"), Some("restore")) => {
+            let id = args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl quarantine restore <operation-id>",
+                )
+            })?;
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl quarantine restore <operation-id>",
+                ));
+            }
+            quarantine_restore(&id)
+        }
+        (Some("quarantine"), Some("cleanup")) => {
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Usage: aegisctl quarantine cleanup",
+                ));
+            }
+            quarantine_cleanup()
+        }
         _ => {
             println!("AegisOS local administration");
             println!("  aegisctl agent create");
             println!("  aegisctl agent list");
             println!("  aegisctl agent revoke <agent-id>");
+            println!("  aegisctl approval issue [--preview-file <path>]");
+            println!("  aegisctl approval activate <approval-id>");
+            println!("  aegisctl approval list");
+            println!("  aegisctl approval revoke <approval-id>");
+            println!("  aegisctl quarantine status <operation-id>");
+            println!("  aegisctl quarantine restore <operation-id>");
+            println!("  aegisctl quarantine cleanup");
             Ok(())
         }
     }
@@ -40,14 +141,17 @@ fn run() -> io::Result<()> {
 fn create_agent() -> io::Result<()> {
     println!("AegisOS agent enrollment — read-only capabilities only");
     let name = prompt("Agent name: ")?;
-    let capability_input =
-        prompt("Capabilities (system_info_read, process_list_read; comma-separated): ")?;
+    let capability_input = prompt(
+        "Capabilities (system_info_read, process_list_read, file_metadata_read, file_preview_read; comma-separated): ",
+    )?;
 
     let mut capabilities = Vec::new();
     for item in capability_input.split(',').map(str::trim) {
         match item {
             "system_info_read" => capabilities.push(Capability::SystemInfoRead),
             "process_list_read" => capabilities.push(Capability::ProcessListRead),
+            "file_metadata_read" => capabilities.push(Capability::FileMetadataRead),
+            "file_preview_read" => capabilities.push(Capability::FilePreviewRead),
             "" => {}
             _ => {
                 return Err(io::Error::new(
@@ -58,10 +162,28 @@ fn create_agent() -> io::Result<()> {
         }
     }
 
+    let filesystem_roots = if capabilities.contains(&Capability::FileMetadataRead)
+        || capabilities.contains(&Capability::FilePreviewRead)
+    {
+        let roots_input =
+            prompt("Approved filesystem roots (comma-separated absolute directories): ")?;
+        roots_input
+            .split(',')
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
     println!("\nEnrollment summary");
     println!("  Name: {}", name.trim());
     for capability in &capabilities {
         println!("  Grant: {capability:?}");
+    }
+    if !filesystem_roots.is_empty() {
+        println!("  Filesystem roots: {:?}", filesystem_roots);
     }
     println!("  Remote access: disabled");
     println!("  File writes / process termination / admin: not available");
@@ -72,7 +194,7 @@ fn create_agent() -> io::Result<()> {
     }
 
     let mut store = AgentStore::load_default()?;
-    let enrolled = store.create_agent(&name, &capabilities)?;
+    let enrolled = store.create_agent_with_roots(&name, &capabilities, &filesystem_roots)?;
     println!("\nAgent enrolled.");
     println!("  ID: {}", enrolled.id);
     println!("  Name: {}", enrolled.name);
@@ -91,8 +213,8 @@ fn list_agents() -> io::Result<()> {
     }
     for record in store.records() {
         println!(
-            "{} | {} | enabled={} | capabilities={:?}",
-            record.id, record.name, record.enabled, record.capabilities
+            "{} | {} | enabled={} | capabilities={:?} | roots={:?}",
+            record.id, record.name, record.enabled, record.capabilities, record.filesystem_roots
         );
     }
     Ok(())
@@ -113,6 +235,452 @@ fn revoke_agent(id: &str) -> io::Result<()> {
         println!("Agent revoked. Its token will no longer authenticate.");
     }
     Ok(())
+}
+
+fn issue_approval_interactive() -> io::Result<()> {
+    println!("AegisOS local preview approval — no filesystem operation is executed");
+    println!(
+        "Provide the values from one completed, eligible preview. Conflicting previews cannot be approved."
+    );
+    let agent_id = prompt("Agent ID: ")?.trim().to_owned();
+    let detected_sid = current_user_sid().unwrap_or_default();
+    if !detected_sid.is_empty() {
+        println!("  Detected current Windows user SID: {detected_sid}");
+    }
+    let user_sid_input =
+        prompt("Current Windows user SID (press Enter to accept detected value): ")?;
+    if !detected_sid.is_empty()
+        && !user_sid_input.trim().is_empty()
+        && user_sid_input.trim() != detected_sid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "entered SID does not match the current Windows user",
+        ));
+    }
+    let user_sid = if user_sid_input.trim().is_empty() {
+        detected_sid
+    } else {
+        user_sid_input.trim().to_owned()
+    };
+    let plan_hash = prompt("Preview plan hash (64 hexadecimal characters): ")?
+        .trim()
+        .to_owned();
+    let action = prompt("Action (create, replace, move, delete): ")?
+        .trim()
+        .to_owned();
+    let source_path = optional_prompt("Exact source path (blank when not applicable): ")?;
+    let destination_path = optional_prompt("Exact destination path (blank when not applicable): ")?;
+    let source_identity =
+        optional_prompt("Source handle identity from preview (blank when not applicable): ")?;
+    let destination_identity =
+        optional_prompt("Destination handle identity from preview (blank when not applicable): ")?;
+    let conflict = optional_prompt("Preview conflict code (must be blank for approval): ")?;
+    let approval_level = prompt("Approval level (user or protected_os): ")?
+        .trim()
+        .to_owned();
+    let protected_os = parse_yes_no(&prompt("Protected OS location? (yes/no): ")?)?;
+    let scope = match prompt("Scope (approved_roots or broader_user_files): ")?.trim() {
+        "approved_roots" => ApprovalScope::ApprovedRoots,
+        "broader_user_files" => ApprovalScope::BroaderUserFiles,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid approval scope",
+            ));
+        }
+    };
+    let ttl_minutes = prompt("Approval lifetime in minutes (1-60): ")?
+        .trim()
+        .parse::<u128>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid approval lifetime"))?;
+    if !(1..=60).contains(&ttl_minutes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "approval lifetime must be 1-60 minutes",
+        ));
+    }
+    let (staged_artifact_id, staged_artifact_hash, staged_artifact_len) =
+        prompt_staged_artifact(&action)?;
+
+    let binding = ApprovalBinding {
+        agent_id,
+        user_sid,
+        plan_hash,
+        action,
+        source_path,
+        destination_path,
+        source_identity,
+        destination_identity,
+        staged_artifact_id,
+        staged_artifact_hash,
+        staged_artifact_len,
+        conflict,
+        approval_level,
+        scope,
+        protected_os,
+    };
+    finalize_approval(binding, ttl_minutes)
+}
+
+fn issue_approval_from_file(path: &str) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)?;
+    let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let receipt_value = document
+        .get("data")
+        .and_then(|data| data.get("approval_receipt"))
+        .or_else(|| document.get("approval_receipt"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "preview receipt not found"))?;
+    let receipt: PreviewReceipt =
+        serde_json::from_value(receipt_value.clone()).map_err(io::Error::other)?;
+    if !receipt.eligible || receipt.conflict.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only an eligible, conflict-free preview can be approved",
+        ));
+    }
+    let detected_sid = current_user_sid().unwrap_or_default();
+    if !detected_sid.is_empty() {
+        println!("  Detected current Windows user SID: {detected_sid}");
+    }
+    let user_sid_input =
+        prompt("Current Windows user SID (press Enter to accept detected value): ")?;
+    if !detected_sid.is_empty()
+        && !user_sid_input.trim().is_empty()
+        && user_sid_input.trim() != detected_sid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "entered SID does not match the current Windows user",
+        ));
+    }
+    let user_sid = if user_sid_input.trim().is_empty() {
+        detected_sid
+    } else {
+        user_sid_input.trim().to_owned()
+    };
+    let scope = match prompt("Scope (approved_roots or broader_user_files): ")?.trim() {
+        "approved_roots" => ApprovalScope::ApprovedRoots,
+        "broader_user_files" => ApprovalScope::BroaderUserFiles,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid approval scope",
+            ));
+        }
+    };
+    let ttl_minutes = prompt("Approval lifetime in minutes (1-60): ")?
+        .trim()
+        .parse::<u128>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid approval lifetime"))?;
+    if !(1..=60).contains(&ttl_minutes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "approval lifetime must be 1-60 minutes",
+        ));
+    }
+    let action = receipt.action.clone();
+    let (staged_artifact_id, staged_artifact_hash, staged_artifact_len) =
+        prompt_staged_artifact(&action)?;
+    let binding = ApprovalBinding {
+        agent_id: receipt.agent_id,
+        user_sid,
+        plan_hash: receipt.plan_hash,
+        action: receipt.action,
+        source_path: receipt.source_path,
+        destination_path: receipt.destination_path,
+        source_identity: receipt.source_identity,
+        destination_identity: receipt.destination_identity,
+        staged_artifact_id,
+        staged_artifact_hash,
+        staged_artifact_len,
+        conflict: receipt.conflict,
+        approval_level: receipt.approval_required,
+        scope,
+        protected_os: receipt.protected_os,
+    };
+    finalize_approval(binding, ttl_minutes)
+}
+
+fn prompt_staged_artifact(
+    action: &str,
+) -> io::Result<(Option<String>, Option<String>, Option<u64>)> {
+    if !matches!(action, "create" | "replace") {
+        return Ok((None, None, None));
+    }
+    let artifact_id = prompt("Staged artifact ID: ")?.trim().to_owned();
+    let artifact_hash = prompt("Staged artifact SHA-256 (64 hexadecimal characters): ")?
+        .trim()
+        .to_owned();
+    let artifact_len = prompt("Staged artifact byte length: ")?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid artifact byte length"))?;
+    Ok((Some(artifact_id), Some(artifact_hash), Some(artifact_len)))
+}
+
+fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<()> {
+    println!("\nExact approval summary");
+    println!("  Agent: {}", binding.agent_id);
+    println!("  User SID: {}", binding.user_sid);
+    println!("  Plan hash: {}", binding.plan_hash);
+    println!("  Action: {}", binding.action);
+    println!("  Source: {}", display_optional(&binding.source_path));
+    println!(
+        "  Destination: {}",
+        display_optional(&binding.destination_path)
+    );
+    println!(
+        "  Source identity: {}",
+        display_optional(&binding.source_identity)
+    );
+    println!(
+        "  Destination identity: {}",
+        display_optional(&binding.destination_identity)
+    );
+    println!(
+        "  Staged artifact ID: {}",
+        display_optional(&binding.staged_artifact_id)
+    );
+    println!(
+        "  Staged artifact hash: {}",
+        display_optional(&binding.staged_artifact_hash)
+    );
+    println!(
+        "  Staged artifact length: {}",
+        binding
+            .staged_artifact_len
+            .map(|length| length.to_string())
+            .unwrap_or_else(|| "<none>".into())
+    );
+    println!("  Conflict: {}", display_optional(&binding.conflict));
+    println!("  Approval level: {}", binding.approval_level);
+    println!("  Scope: {:?}", binding.scope);
+    println!("  Protected OS: {}", binding.protected_os);
+    println!("  Lifetime: {ttl_minutes} minute(s)");
+    let confirmation = prompt(&format!(
+        "Type APPROVE {} to issue this one-use approval: ",
+        binding.plan_hash
+    ))?;
+    if confirmation.trim() != format!("APPROVE {}", binding.plan_hash) {
+        println!("Approval cancelled.");
+        return Ok(());
+    }
+    let mut store = ApprovalStore::load_default()?;
+    let issued = store.issue_persisted(binding, now_unix_ms(), ttl_minutes * 60_000)?;
+    println!("\nApproval issued locally.");
+    println!("  ID: {}", issued.id);
+    println!("  Secret (shown once; do not share): {}", issued.secret);
+    println!("  Expires at (Unix ms): {}", issued.expires_at_unix_ms);
+    println!(
+        "This record is not accepted by the agent HTTP endpoint and does not execute a file operation."
+    );
+    Ok(())
+}
+
+fn activate_approval(id: &str) -> io::Result<()> {
+    let store = ApprovalStore::load_default()?;
+    let record = store
+        .list()
+        .into_iter()
+        .find(|record| record.id == id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "approval not found"))?;
+    if record.consumed {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "approval has already been consumed",
+        ));
+    }
+    println!("\nExact activation binding");
+    println!("  Agent: {}", record.binding.agent_id);
+    println!("  User SID: {}", record.binding.user_sid);
+    println!("  Plan hash: {}", record.binding.plan_hash);
+    println!("  Action: {}", record.binding.action);
+    println!(
+        "  Source: {}",
+        display_optional(&record.binding.source_path)
+    );
+    println!(
+        "  Destination: {}",
+        display_optional(&record.binding.destination_path)
+    );
+    println!(
+        "  Source identity: {}",
+        display_optional(&record.binding.source_identity)
+    );
+    println!(
+        "  Destination identity: {}",
+        display_optional(&record.binding.destination_identity)
+    );
+    println!("  Approval ID: {}", record.id);
+    println!("  Expires at (Unix ms): {}", record.expires_at_unix_ms);
+    let confirmation = prompt(&format!("Type ACTIVATE {} to continue: ", record.id))?;
+    if confirmation.trim() != format!("ACTIVATE {}", record.id) {
+        println!("Activation cancelled.");
+        return Ok(());
+    }
+    let secret = Zeroizing::new(rpassword::prompt_password(
+        "Approval secret (input hidden): ",
+    )?);
+    let receipt = local_control::activate(
+        DEFAULT_CONTROL_PIPE_NAME,
+        &record.id,
+        secret.as_str(),
+        record.binding,
+    )?;
+    println!("\nApproval activated locally.");
+    println!("  Session ID: {}", receipt.session_id);
+    println!("  Expires at (Unix ms): {}", receipt.expires_at_unix_ms);
+    println!("The session is held in memory only and is not accepted by agent HTTP.");
+    Ok(())
+}
+
+fn list_approvals() -> io::Result<()> {
+    let store = ApprovalStore::load_default()?;
+    let records = store.list();
+    if records.is_empty() {
+        println!("No local approvals are stored.");
+        return Ok(());
+    }
+    for record in records {
+        println!(
+            "{} | agent={} | action={} | scope={:?} | protected_os={} | consumed={} | expires_at_ms={} | source={} | destination={}",
+            record.id,
+            record.binding.agent_id,
+            record.binding.action,
+            record.binding.scope,
+            record.binding.protected_os,
+            record.consumed,
+            record.expires_at_unix_ms,
+            display_optional(&record.binding.source_path),
+            display_optional(&record.binding.destination_path),
+        );
+    }
+    Ok(())
+}
+
+fn revoke_approval(id: &str) -> io::Result<()> {
+    let mut store = ApprovalStore::load_default()?;
+    if !store.list().iter().any(|record| record.id == id) {
+        println!("Approval not found.");
+        return Ok(());
+    }
+    let confirmation = prompt(&format!("Type REVOKE {id} to revoke this approval: "))?;
+    if confirmation.trim() != format!("REVOKE {id}") {
+        println!("Revocation cancelled.");
+        return Ok(());
+    }
+    if store.revoke_persisted(id)? {
+        println!("Approval revoked.");
+    }
+    Ok(())
+}
+
+fn quarantine_store() -> io::Result<QuarantineStore> {
+    const MAX_QUARANTINE_BYTES: u64 = 1 << 30;
+    const QUARANTINE_TTL_MS: u128 = 7 * 24 * 60 * 60 * 1_000;
+    QuarantineStore::new(
+        QuarantineStore::default_directory()?,
+        MAX_QUARANTINE_BYTES,
+        QUARANTINE_TTL_MS,
+    )
+}
+
+fn required_current_sid() -> io::Result<String> {
+    current_user_sid().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the current Windows user SID is unavailable",
+        )
+    })
+}
+
+fn quarantine_status(operation_id: &str) -> io::Result<()> {
+    let store = quarantine_store()?;
+    let sid = required_current_sid()?;
+    let record = store
+        .get(operation_id, &sid)
+        .map_err(|error| io::Error::other(format!("quarantine lookup failed: {error:?}")))?;
+    println!("Operation: {}", record.operation_id);
+    println!("State: {:?}", record.state);
+    println!("Original path: {}", record.original_path.display());
+    println!("Approval: {}", record.approval_id);
+    println!("Expires at (Unix ms): {}", record.expires_at_unix_ms);
+    Ok(())
+}
+
+fn quarantine_restore(operation_id: &str) -> io::Result<()> {
+    let store = quarantine_store()?;
+    let sid = required_current_sid()?;
+    let record = store
+        .get(operation_id, &sid)
+        .map_err(|error| io::Error::other(format!("quarantine lookup failed: {error:?}")))?;
+    if record.state != QuarantineState::Quarantined {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only a quarantined operation can be restored",
+        ));
+    }
+    let confirmation = prompt(&format!(
+        "Type RESTORE {operation_id} to restore {}: ",
+        record.original_path.display()
+    ))?;
+    if confirmation.trim() != format!("RESTORE {operation_id}") {
+        println!("Restore cancelled.");
+        return Ok(());
+    }
+    let restored = store
+        .restore(operation_id, &sid)
+        .map_err(|error| io::Error::other(format!("quarantine restore failed: {error:?}")))?;
+    println!("Restored {}", restored.original_path.display());
+    Ok(())
+}
+
+fn quarantine_cleanup() -> io::Result<()> {
+    let store = quarantine_store()?;
+    let removed = store
+        .expire(now_unix_ms())
+        .map_err(|error| io::Error::other(format!("quarantine cleanup failed: {error:?}")))?;
+    println!("Expired quarantine records removed: {removed}");
+    Ok(())
+}
+
+fn current_user_sid() -> Option<String> {
+    let output = Command::new("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split(|character: char| character == '\"' || character == ',' || character.is_whitespace())
+        .find(|field| field.starts_with("S-1-"))
+        .map(str::to_owned)
+}
+
+fn parse_yes_no(value: &str) -> io::Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "y" => Ok(true),
+        "no" | "n" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected yes or no",
+        )),
+    }
+}
+
+fn optional_prompt(label: &str) -> io::Result<Option<String>> {
+    let value = prompt(label)?;
+    let value = value.trim();
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+fn display_optional(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or("<none>")
 }
 
 fn prompt(label: &str) -> io::Result<String> {

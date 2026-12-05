@@ -1,0 +1,463 @@
+//! Authenticated append-only local named-pipe protocol.
+use crate::AuditStore;
+use aegis_core::{AuditEvent, AuditSink};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\AegisOS.Audit.v1";
+const PROTOCOL_VERSION: u8 = 1;
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const ACK_BYTE: u8 = 0xA5;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendRequest {
+    version: u8,
+    event: AuditEvent,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendResponse {
+    ok: bool,
+    sequence: u64,
+    error: Option<String>,
+}
+
+pub struct BrokerAuditClient {
+    pipe_name: String,
+}
+
+impl BrokerAuditClient {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn check_available(&self) -> io::Result<()> {
+        let _pipe = connect_pipe(&self.pipe_name)?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn check_available(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows audit broker pipe is unavailable on this platform",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn append_over_pipe(&self, event: &AuditEvent) -> io::Result<()> {
+        let mut pipe = connect_pipe(&self.pipe_name)?;
+        let request = serde_json::to_vec(&AppendRequest {
+            version: PROTOCOL_VERSION,
+            event: event.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if request.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit IPC frame exceeds limit",
+            ));
+        }
+        pipe.write_all(&(request.len() as u32).to_le_bytes())?;
+        pipe.write_all(&request)?;
+        pipe.flush()?;
+        let mut length = [0_u8; 4];
+        pipe.read_exact(&mut length)?;
+        let response_len = u32::from_le_bytes(length) as usize;
+        if response_len == 0 || response_len > 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid audit broker response length",
+            ));
+        }
+        let mut response = vec![0_u8; response_len];
+        pipe.read_exact(&mut response)?;
+        let response: AppendResponse = serde_json::from_slice(&response).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid audit broker response")
+        })?;
+        pipe.write_all(&[ACK_BYTE])?;
+        if !response.ok {
+            return Err(io::Error::other(
+                response
+                    .error
+                    .unwrap_or_else(|| "audit broker rejected append".into()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AuditSink for BrokerAuditClient {
+    fn append(&self, event: &AuditEvent) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.append_over_pipe(event)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = event;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows audit broker pipe is unavailable on this platform",
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
+    let deadline = std::time::Instant::now() + IO_DEADLINE;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+        {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if matches!(error.raw_os_error(), Some(2 | 231))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn serve_named_pipe(
+    store: Arc<Mutex<AuditStore>>,
+    pipe_name: &str,
+    client_sid: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    use std::ptr::null_mut;
+    use std::thread;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError,
+        INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    };
+
+    if !valid_sid(client_sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid configured client SID",
+        ));
+    }
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{client_sid})");
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let security = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
+
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                (MAX_FRAME_BYTES + 4) as u32,
+                (MAX_FRAME_BYTES + 4) as u32,
+                0,
+                &security,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            unsafe {
+                LocalFree(descriptor);
+            }
+            return Err(io::Error::last_os_error());
+        }
+
+        let connected = loop {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break false;
+            }
+            let ok = unsafe { ConnectNamedPipe(handle, null_mut()) };
+            if ok != 0 {
+                break true;
+            }
+            let error = unsafe { GetLastError() };
+            if error == ERROR_PIPE_CONNECTED {
+                break true;
+            }
+            if error == ERROR_PIPE_LISTENING {
+                thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            break false;
+        };
+
+        if connected {
+            if let Err(error) = handle_client(handle, &store, &stop) {
+                // Protocol and acknowledgement errors are isolated to the
+                // current client. Only a tagged storage failure stops the
+                // broker so the gateway continues to fail closed.
+                if is_fatal_client_error(&error) {
+                    unsafe {
+                        DisconnectNamedPipe(handle);
+                        CloseHandle(handle);
+                        LocalFree(descriptor);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        unsafe {
+            DisconnectNamedPipe(handle);
+            CloseHandle(handle);
+        }
+    }
+    unsafe {
+        LocalFree(descriptor);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn handle_client(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    store: &Arc<Mutex<AuditStore>>,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    let mut length = [0_u8; 4];
+    if !pipe_read_exact(handle, &mut length, stop)? {
+        return Ok(());
+    }
+    let frame_len = u32::from_le_bytes(length) as usize;
+    if frame_len == 0 || frame_len > MAX_FRAME_BYTES {
+        return write_response_and_ack(
+            handle,
+            &AppendResponse {
+                ok: false,
+                sequence: 0,
+                error: Some("invalid_frame_length".into()),
+            },
+            stop,
+        );
+    }
+    let mut bytes = vec![0_u8; frame_len];
+    if !pipe_read_exact(handle, &mut bytes, stop)? {
+        return Ok(());
+    }
+    let request: AppendRequest = match serde_json::from_slice::<AppendRequest>(&bytes) {
+        Ok(request) if request.version == PROTOCOL_VERSION => request,
+        _ => {
+            return write_response_and_ack(
+                handle,
+                &AppendResponse {
+                    ok: false,
+                    sequence: 0,
+                    error: Some("invalid_request".into()),
+                },
+                stop,
+            );
+        }
+    };
+    let mut guard = store
+        .lock()
+        .map_err(|_| io::Error::other("audit store mutex poisoned"))?;
+    match guard.append(&request.event) {
+        Ok(()) => write_response_and_ack(
+            handle,
+            &AppendResponse {
+                ok: true,
+                sequence: guard.sequence(),
+                error: None,
+            },
+            stop,
+        ),
+        Err(error) => {
+            let _ = write_response_and_ack(
+                handle,
+                &AppendResponse {
+                    ok: false,
+                    sequence: 0,
+                    error: Some(error.to_string()),
+                },
+                stop,
+            );
+            Err(io::Error::other(format!(
+                "audit storage append failed: {error}"
+            )))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_response_and_ack(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    response: &AppendResponse,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    write_response(handle, response)?;
+    let mut ack = [0_u8; 1];
+    if !pipe_read_exact(handle, &mut ack, stop)? {
+        return Ok(());
+    }
+    if ack[0] != ACK_BYTE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid audit IPC acknowledgement",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pipe_read_exact(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    buffer: &mut [u8],
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    let deadline = std::time::Instant::now() + IO_DEADLINE;
+    let mut offset = 0;
+    while offset < buffer.len() {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut read = 0_u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buffer[offset..].as_mut_ptr(),
+                (buffer.len() - offset) as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            if read == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            } else {
+                offset += read as usize;
+            }
+            continue;
+        }
+        let error = unsafe { GetLastError() };
+        if error == ERROR_NO_DATA {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "audit IPC read deadline exceeded",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        } else if error == ERROR_BROKEN_PIPE {
+            return Ok(false);
+        } else {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn write_response(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    response: &AppendResponse,
+) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_NO_DATA, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+    let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
+    let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+    frame.append(&mut bytes);
+    let deadline = std::time::Instant::now() + IO_DEADLINE;
+    let mut offset = 0;
+    while offset < frame.len() {
+        let mut written = 0_u32;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                frame[offset..].as_ptr(),
+                (frame.len() - offset) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            if unsafe { GetLastError() } == ERROR_NO_DATA && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "audit IPC write returned zero",
+            ));
+        }
+        offset += written as usize;
+    }
+    Ok(())
+}
+
+fn is_fatal_client_error(error: &io::Error) -> bool {
+    error
+        .to_string()
+        .starts_with("audit storage append failed:")
+}
+
+#[cfg(windows)]
+fn valid_sid(value: &str) -> bool {
+    value.len() <= 184
+        && value.strip_prefix("S-").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_protocol_errors_are_nonfatal_but_storage_failures_are_fatal() {
+        let protocol_error = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid audit IPC acknowledgement",
+        );
+        assert!(!is_fatal_client_error(&protocol_error));
+
+        let storage_error =
+            io::Error::other("audit storage append failed: checkpoint authentication failed");
+        assert!(is_fatal_client_error(&storage_error));
+    }
+}

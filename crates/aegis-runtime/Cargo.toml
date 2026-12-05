@@ -7,12 +7,15 @@ rust-version.workspace = true
 
 [dependencies]
 aegis-core = { path = "../aegis-core" }
+aegis-audit = { path = "../aegis-audit" }
 aegis-protocol = { path = "../aegis-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.3"
 sha2 = "0.10"
 subtle = "2.6"
+zeroize = "1"
+rpassword = "7"
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
@@ -21,3 +24,11 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 aegis-windows = { path = "../aegis-windows" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

@@ -1,6 +1,9 @@
 use crate::agent_store::AgentStore;
+use crate::approval_store::ApprovalStore;
+use crate::local_control;
+use crate::mutation_session::MutationSessionStore;
 use crate::{ControlPlane, NativeWindowsPlatform};
-use aegis_core::AuditJournal;
+use aegis_audit::pipe::{BrokerAuditClient, DEFAULT_PIPE_NAME};
 use aegis_protocol::{AgentRequest, AgentResponse, ResponseStatus};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -34,10 +37,16 @@ pub const DEFAULT_LOCAL_PORT: u16 = 37_651;
 pub fn serve_local(port: u16) -> io::Result<()> {
     let store_directory = AgentStore::default_directory()?;
     let _store = AgentStore::load(&store_directory)?;
-    let audit_path = store_directory
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("audit.jsonl");
+    let approval_directory = ApprovalStore::default_directory()?;
+    let gateway_sid = local_control::current_process_sid()?;
+    let mutation_sessions = Arc::new(MutationSessionStore::new(
+        approval_directory,
+        gateway_sid.clone(),
+    )?);
+    let control_server = local_control::start(Arc::clone(&mutation_sessions), gateway_sid)?;
+    let audit_client = BrokerAuditClient::new(DEFAULT_PIPE_NAME);
+    audit_client.check_available()?;
+    let audit_pipe_name = DEFAULT_PIPE_NAME.to_owned();
 
     let runtime = Builder::new_current_thread()
         .enable_io()
@@ -46,6 +55,7 @@ pub fn serve_local(port: u16) -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     runtime.block_on(async move {
+        let _control_server = control_server;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         println!("AegisOS local API listening on http://127.0.0.1:{port}");
         println!("Loopback only; remote connections are not accepted. Press Ctrl+C to stop.");
@@ -56,16 +66,25 @@ pub fn serve_local(port: u16) -> io::Result<()> {
             stream.set_nodelay(true)?;
 
             let store_directory = store_directory.clone();
-            let audit_path = audit_path.clone();
+            let audit_pipe_name = audit_pipe_name.clone();
+            let mutation_sessions = Arc::clone(&mutation_sessions);
             let rate_limiter = Arc::clone(&rate_limiter);
             let service = service_fn(move |request| {
                 let store_directory = store_directory.clone();
-                let audit_path = audit_path.clone();
+                let audit_pipe_name = audit_pipe_name.clone();
+                let mutation_sessions = Arc::clone(&mutation_sessions);
                 let rate_limiter = Arc::clone(&rate_limiter);
                 async move {
                     Ok::<_, Infallible>(
-                        route_request(request, port, &store_directory, &audit_path, &rate_limiter)
-                            .await,
+                        route_request(
+                            request,
+                            port,
+                            &store_directory,
+                            &audit_pipe_name,
+                            &mutation_sessions,
+                            &rate_limiter,
+                        )
+                        .await,
                     )
                 }
             });
@@ -90,7 +109,8 @@ async fn route_request(
     request: Request<Incoming>,
     port: u16,
     store_directory: &Path,
-    audit_path: &Path,
+    audit_pipe_name: &str,
+    mutation_sessions: &Arc<MutationSessionStore>,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
 ) -> Response<Full<Bytes>> {
     let unknown_id = "unknown";
@@ -152,9 +172,7 @@ async fn route_request(
         );
     };
     if parts.headers.get_all(CONTENT_TYPE).iter().count() != 1
-        || !content_type
-            .to_ascii_lowercase()
-            .starts_with("application/json")
+        || !is_supported_json_content_type(content_type)
     {
         return response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -280,7 +298,12 @@ async fn route_request(
             );
         }
     };
-    let plane = ControlPlane::new(policy, AuditJournal::new(audit_path), NativeWindowsPlatform);
+    let plane = ControlPlane::with_mutation_sessions(
+        policy,
+        BrokerAuditClient::new(audit_pipe_name.to_owned()),
+        NativeWindowsPlatform,
+        Arc::clone(mutation_sessions),
+    );
     let result = plane.dispatch(agent_id, agent_request);
     let status = match result.status {
         ResponseStatus::Ok => StatusCode::OK,
@@ -289,11 +312,56 @@ async fn route_request(
             Some("audit_unavailable" | "audit_completion_unavailable") => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Some("unsupported_platform") => StatusCode::NOT_IMPLEMENTED,
+            Some("unsupported_platform" | "filesystem_preview_unavailable") => {
+                StatusCode::NOT_IMPLEMENTED
+            }
+            Some(
+                "target_outside_approved_root"
+                | "no_filesystem_roots_granted"
+                | "remote_path_not_allowed",
+            ) => StatusCode::FORBIDDEN,
             _ => StatusCode::BAD_REQUEST,
         },
     };
     response(status, result)
+}
+
+/// Accept only application/json with an optional UTF-8 charset parameter.
+fn is_supported_json_content_type(value: &str) -> bool {
+    let mut parameters = value.split(';');
+    if !parameters
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return false;
+    }
+
+    let mut saw_charset = false;
+    for parameter in parameters {
+        let Some((name, value)) = parameter.trim().split_once('=') else {
+            return false;
+        };
+        if !name.trim().eq_ignore_ascii_case("charset") || saw_charset {
+            return false;
+        }
+        let raw_charset = value.trim();
+        let charset = if raw_charset.starts_with('"') && raw_charset.ends_with('"') {
+            if raw_charset.len() < 2 {
+                return false;
+            }
+            &raw_charset[1..raw_charset.len() - 1]
+        } else {
+            if raw_charset.contains('"') {
+                return false;
+            }
+            raw_charset
+        };
+        if !charset.eq_ignore_ascii_case("utf-8") {
+            return false;
+        }
+        saw_charset = true;
+    }
+    true
 }
 
 fn response(status: StatusCode, payload: AgentResponse) -> Response<Full<Bytes>> {
@@ -341,6 +409,39 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_type_accepts_json_and_optional_utf8_charset() {
+        assert!(is_supported_json_content_type("application/json"));
+        assert!(is_supported_json_content_type("Application/JSON"));
+        assert!(is_supported_json_content_type(
+            "application/json; charset=utf-8"
+        ));
+        assert!(is_supported_json_content_type(
+            "application/json; charset=\"UTF-8\""
+        ));
+    }
+
+    #[test]
+    fn content_type_rejects_json_prefixes_and_unsupported_parameters() {
+        for value in [
+            "application/jsonp",
+            "application/json-seq",
+            "text/json",
+            "application/json; charset=utf-16",
+            "application/json; charset=utf-8; charset=utf-8",
+            "application/json; charset=\"\"utf-8\"\"",
+            "application/json; charset=utf-8\"",
+            "application/json; boundary=x",
+            "application/json;",
+            "",
+        ] {
+            assert!(
+                !is_supported_json_content_type(value),
+                "unexpectedly accepted content type: {value}"
+            );
+        }
+    }
 
     #[test]
     fn rate_limiter_enforces_per_agent_and_global_windows() {

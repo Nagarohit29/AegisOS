@@ -4,8 +4,12 @@
 //! handles, read command lines, terminate processes, or mutate system state.
 
 #[cfg(windows)]
+mod mutation;
+#[cfg(windows)]
 mod native;
 
+#[cfg(windows)]
+pub use mutation::*;
 #[cfg(windows)]
 pub use native::*;
 
