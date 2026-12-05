@@ -77,7 +77,8 @@ if (Test-Path -LiteralPath $pythonExe) {
         (Join-Path $repoRoot "scripts\smoke_installed_broker.ps1"),
         (Join-Path $repoRoot "scripts\soak_installed_broker.ps1"),
         (Join-Path $repoRoot "scripts\benchmark_windows.ps1"),
-        (Join-Path $repoRoot "scripts\smoke_mutation_harness.ps1")
+        (Join-Path $repoRoot "scripts\smoke_mutation_harness.ps1"),
+        (Join-Path $repoRoot "scripts\smoke_management_foundation.ps1")
     )
     foreach ($scriptPath in $scriptPaths) {
         $tokens = $null

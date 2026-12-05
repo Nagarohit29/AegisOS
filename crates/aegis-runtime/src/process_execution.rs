@@ -119,6 +119,9 @@ impl ProcessSpec {
         for (name, value) in self.environment.iter() {
             command.env(name, value.value());
         }
+        for name in self.environment.removals() {
+            command.env_remove(name);
+        }
 
         let mut child = command
             .spawn()
