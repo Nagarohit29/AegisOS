@@ -13,7 +13,6 @@ $installedExe = Join-Path $programDir "aegis-mutation-broker.exe"
 $dataRoot = Join-Path $env:ProgramData "AegisOS\MutationBroker"
 $dataDir = Join-Path $dataRoot "State"
 $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
-$scExe = Join-Path $env:SystemRoot "System32\sc.exe"
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -62,6 +61,12 @@ public static class AegisMutationServiceNative {
     public struct SERVICE_SID_INFO { public uint dwServiceSidType; }
     [DllImport("advapi32.dll", EntryPoint="ChangeServiceConfig2W", ExactSpelling=true, SetLastError=true)]
     public static extern bool ChangeServiceConfig2(IntPtr service, uint infoLevel, ref SERVICE_SID_INFO info);
+    [DllImport("advapi32.dll", EntryPoint="ChangeServiceConfigW", ExactSpelling=true, SetLastError=true)]
+    public static extern bool ChangeServiceConfigNative(
+        IntPtr service, uint serviceType, uint startType, uint errorControl,
+        IntPtr binaryPathName, IntPtr loadOrderGroup, IntPtr tagId,
+        IntPtr dependencies, IntPtr serviceStartName, IntPtr password,
+        IntPtr displayName);
     [DllImport("advapi32.dll", EntryPoint="DeleteService", ExactSpelling=true, SetLastError=true)]
     public static extern bool DeleteService(IntPtr service);
     [DllImport("advapi32.dll", EntryPoint="CloseServiceHandle", ExactSpelling=true, SetLastError=true)]
@@ -106,15 +111,29 @@ try {
         throw "Could not enable the mutation broker service SID: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
 
-    $showSid = & $scExe showsid $serviceName 2>&1
-    $sidMatch = $showSid | Select-String -Pattern 'SERVICE SID:\s+(S-1-5-80-[0-9-]+)' | Select-Object -First 1
-    $serviceSid = if ($sidMatch) { $sidMatch.Matches[0].Groups[1].Value } else { $null }
+    try {
+        $serviceSid = ([Security.Principal.NTAccount]::new($serviceAccount)).Translate([Security.Principal.SecurityIdentifier]).Value
+    }
+    catch {
+        throw "Could not resolve the registered mutation broker service SID: $($_.Exception.Message)"
+    }
     if ($serviceSid -notmatch '^S-1-5-80-[0-9-]+$') {
         throw "Could not resolve the registered mutation broker service SID."
     }
     $binaryPath = '"{0}" --service --data-dir "{1}" --client-sid {2} --service-sid {3}' -f $installedExe, $dataDir, $ClientSid, $serviceSid
-    & $scExe config $serviceName ("binPath= {0}" -f $binaryPath) | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not bind the registered service SID into the broker command line." }
+    $noChange = [uint32]::MaxValue
+    $binaryPathPointer = [Runtime.InteropServices.Marshal]::StringToHGlobalUni($binaryPath)
+    try {
+        if (-not [AegisMutationServiceNative]::ChangeServiceConfigNative(
+            $service, $noChange, $noChange, $noChange, $binaryPathPointer,
+            [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero,
+            [IntPtr]::Zero, [IntPtr]::Zero)) {
+            throw "Could not bind the registered service SID into the broker command line: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($binaryPathPointer)
+    }
 
     $programAcl = @(
         "*S-1-5-18:(OI)(CI)F",

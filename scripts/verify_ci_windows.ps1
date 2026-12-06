@@ -25,6 +25,17 @@ foreach ($scriptPath in $scriptPaths) {
     }
 }
 
+$mutationInstaller = Get-Content -Raw (Join-Path $repoRoot "scripts\install_mutation_broker.ps1")
+if ($mutationInstaller -match '& \$scExe config') {
+    throw "Mutation broker installation must not reconfigure the service through sc.exe config."
+}
+if ($mutationInstaller -notmatch 'ChangeServiceConfigNative') {
+    throw "Mutation broker installation must use the native ChangeServiceConfig API."
+}
+if ($mutationInstaller -notmatch 'StringToHGlobalUni' -or $mutationInstaller -notmatch 'FreeHGlobal') {
+    throw "Mutation broker installation must pass the binary path through an explicitly allocated native string."
+}
+
 $python = Get-Command python.exe -ErrorAction SilentlyContinue
 if ($python) {
     $pythonScripts = @(
@@ -94,6 +105,10 @@ try {
     Invoke-CargoCheck @("build", "--release", "-p", "aegis-mutation-broker", "--bin", "aegis-mutation-broker") "Mutation broker release build failed"
     New-Item -ItemType Directory -Force -Path $probeRoot | Out-Null
     $brokerExe = Join-Path $repoRoot "target\release\aegis-mutation-broker.exe"
+    $installedBrokerExe = Join-Path $env:ProgramFiles "AegisOS\MutationBroker\aegis-mutation-broker.exe"
+    $allowedBrokerPaths = @($brokerExe, $installedBrokerExe) | ForEach-Object {
+        [System.IO.Path]::GetFullPath($_)
+    }
     $verification = @(& $brokerExe --verify --data-dir $probeRoot 2>&1)
     if ($LASTEXITCODE -ne 0 -or -not ($verification -contains "mutation_gate=disabled_by_default")) {
         throw "Mutation broker verification did not prove the disabled-by-default gate."
@@ -138,8 +153,15 @@ try {
     try {
         $mutationServices = @(Get-CimInstance Win32_Service -Filter "Name='AegisMutationBroker'" -ErrorAction Stop)
         foreach ($service in $mutationServices) {
-            if ([string]::IsNullOrWhiteSpace($service.PathName) -or $service.PathName -notmatch [regex]::Escape($brokerExe)) {
-                throw "The installed mutation service does not reference the expected release broker binary."
+            $matchesAllowedPath = $false
+            foreach ($allowedPath in $allowedBrokerPaths) {
+                if (-not [string]::IsNullOrWhiteSpace($service.PathName) -and $service.PathName -match [regex]::Escape($allowedPath)) {
+                    $matchesAllowedPath = $true
+                    break
+                }
+            }
+            if (-not $matchesAllowedPath) {
+                throw "The installed mutation service does not reference the expected release or protected installed broker binary."
             }
         }
         $brokerProcesses = @(Get-CimInstance Win32_Process -Filter "Name='aegis-mutation-broker.exe'" -ErrorAction Stop)
@@ -157,7 +179,7 @@ try {
         }
     }
     catch {
-        if ($_.Exception.Message -match "unexpectedly has a TCP listener|expected release broker|unexpected executable path|executable path could not") {
+        if ($_.Exception.Message -match "unexpectedly has a TCP listener|expected release or protected installed broker|unexpected executable path|executable path could not") {
             throw
         }
         throw "Process and TCP inspection failed closed: $($_.Exception.Message)"
