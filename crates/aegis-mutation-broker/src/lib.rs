@@ -14,7 +14,7 @@ use aegis_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\AegisOS.Mutation.v1";
 pub const DEFAULT_AUDIT_PIPE_NAME: &str = aegis_audit::pipe::DEFAULT_PIPE_NAME;
@@ -326,6 +326,56 @@ pub fn plan_digest(plan: &MutationPlan) -> Result<String, serde_json::Error> {
     let bytes = serde_json::to_vec(plan)?;
     let digest = Sha256::digest(bytes);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Exercise the same refusal-first authorization path used by the service
+/// before a verification command reports the default gate state.
+pub fn verify_default_gate() -> io::Result<()> {
+    let broker = MutationBroker::new(BrokerConfig::new(
+        false,
+        "S-1-5-21-100",
+        "S-1-5-80-100-200-300-400-500",
+        DEFAULT_PIPE_NAME,
+    )?);
+    let root = PathBuf::from(r"C:\AegisOS\approved");
+    let request = MutationBrokerRequest {
+        version: PROTOCOL_VERSION,
+        request_id: "verification-request".into(),
+        agent_id: "verification-agent".into(),
+        user_sid: "S-1-5-21-100".into(),
+        session_id: "verification-session".into(),
+        approval_id: "verification-approval".into(),
+        plan_hash: "0".repeat(64),
+        plan_digest: "0".repeat(64),
+        audit_correlation_id: "verification-audit".into(),
+        audit_intent_id: Some("verification-intent".into()),
+        approval_expires_at_unix_ms: u128::MAX,
+        deadline_unix_ms: u128::MAX,
+        protected_os: false,
+        plan: MutationPlan {
+            action: FilesystemMutationAction::Move,
+            approved_root: root.clone(),
+            source_path: Some(root.join("source.txt")),
+            destination_path: Some(root.join("destination.txt")),
+            expected_source: None,
+            expected_destination: None,
+            staged_artifact_path: None,
+            quarantine_path: None,
+        },
+    };
+    let response = broker.process(
+        &request,
+        &PipePeerIdentity::authenticated_local("S-1-5-21-100"),
+        0,
+    );
+    if !matches!(response.status, BrokerStatus::Disabled)
+        || response.code != BrokerError::MutationDisabled.code()
+    {
+        return Err(io::Error::other(
+            "mutation broker default gate did not refuse mutation",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_request_shape(request: &MutationBrokerRequest) -> Result<(), BrokerError> {
@@ -976,6 +1026,11 @@ mod tests {
         );
         assert_eq!(response.status, BrokerStatus::Disabled);
         assert_eq!(response.code, "mutation_disabled");
+    }
+
+    #[test]
+    fn default_gate_probe_exercises_the_real_authorization_path() {
+        verify_default_gate().unwrap();
     }
 
     #[test]

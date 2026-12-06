@@ -63,9 +63,42 @@ jobs:
         shell: pwsh
         run: ./scripts/verify_ci_windows.ps1
 
+  windows-foundation:
+    name: windows foundation smoke and soak
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins
+
+      - name: Run management foundation smoke
+        shell: pwsh
+        run: ./scripts/smoke_management_foundation.ps1
+
+      - name: Run isolated mutation harness
+        shell: pwsh
+        run: ./scripts/smoke_mutation_harness.ps1
+
+      - name: Run release benchmark
+        shell: pwsh
+        run: ./scripts/benchmark_windows.ps1 -SkipReleaseBuild
+
+      - name: Run isolated broker and gateway soak
+        shell: pwsh
+        run: ./scripts/soak_windows_stack.ps1
+
   security-audit:
     name: dependency audit
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

@@ -152,6 +152,7 @@ fn run() -> std::io::Result<()> {
     {
         if verify {
             std::fs::create_dir_all(&arguments.data_dir)?;
+            aegis_mutation_broker::verify_default_gate()?;
             println!(
                 "mutation_broker_data_verified={}",
                 arguments.data_dir.display()

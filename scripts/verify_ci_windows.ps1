@@ -54,6 +54,38 @@ function Invoke-CargoCheck {
     }
 }
 
+$knownAegisExecutableNames = @(
+    "aegis-audit-broker.exe",
+    "aegis-agentd.exe",
+    "aegis-mutation-broker.exe",
+    "aegisctl.exe"
+)
+$knownAegisExecutablePaths = @(
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot "target\release\aegis-audit-broker.exe")),
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot "target\release\aegis-agentd.exe")),
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot "target\release\aegis-mutation-broker.exe")),
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot "target\release\aegisctl.exe"))
+)
+
+function Test-AegisProgramPath {
+    param([AllowNull()][string]$ProgramPath)
+
+    if ([string]::IsNullOrWhiteSpace($ProgramPath)) {
+        return $false
+    }
+    $trimmed = $ProgramPath.Trim().Trim('"')
+    $leaf = [System.IO.Path]::GetFileName($trimmed)
+    if ($knownAegisExecutableNames -contains $leaf) {
+        return $true
+    }
+    try {
+        return $knownAegisExecutablePaths -contains [System.IO.Path]::GetFullPath($trimmed)
+    }
+    catch {
+        return $false
+    }
+}
+
 Push-Location $repoRoot
 $probeRoot = Join-Path $env:TEMP ("aegis-ci-mutation-probe-{0}" -f ([Guid]::NewGuid().ToString("N")))
 try {
@@ -72,29 +104,63 @@ try {
     Invoke-CargoCheck @("test", "-p", "aegis-runtime", "environment_manager::tests::user_scope_apply_reports_new_process_requirement_and_notifies", "--lib", "--", "--exact") "Environment scope reporting test failed"
     Invoke-CargoCheck @("test", "-p", "aegis-runtime", "process_execution::tests::output_redaction_removes_secret_values", "--lib", "--", "--exact") "Secret redaction test failed"
 
-    if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
-        $aegisRules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -match "Aegis" -or $_.DisplayName -match "Aegis"
-        })
-        if ($aegisRules.Count -gt 0) {
-            throw "Aegis firewall rules were found in the CI host."
+    $firewallRuleCommand = Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue
+    $firewallApplicationCommand = Get-Command Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+    if (-not $firewallRuleCommand -or -not $firewallApplicationCommand) {
+        throw "Firewall rule and application-filter cmdlets are required for the no-firewall-rule integration check."
+    }
+    try {
+        $firewallRules = @(Get-NetFirewallRule -ErrorAction Stop)
+        foreach ($rule in $firewallRules) {
+            if ($rule.Name -match "Aegis" -or $rule.DisplayName -match "Aegis") {
+                throw "Aegis firewall rules were found in the CI host."
+            }
+            $applicationFilters = @(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop)
+            foreach ($filter in $applicationFilters) {
+                if (Test-AegisProgramPath ([string]$filter.Program)) {
+                    throw "A firewall application filter references an Aegis executable."
+                }
+            }
         }
     }
-    else {
-        throw "Get-NetFirewallRule is required for the no-firewall-rule integration check."
+    catch {
+        if ($_.Exception.Message -match "Aegis firewall rules|Aegis executable") {
+            throw
+        }
+        throw "Firewall inspection failed closed: $($_.Exception.Message)"
     }
 
-    if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
-        $brokerProcesses = @(Get-Process -Name "aegis-mutation-broker" -ErrorAction SilentlyContinue)
+    $tcpCommand = Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue
+    $processCommand = Get-Command Get-CimInstance -ErrorAction SilentlyContinue
+    if (-not $tcpCommand -or -not $processCommand) {
+        throw "Get-NetTCPConnection and Get-CimInstance are required for the no-listener integration check."
+    }
+    try {
+        $mutationServices = @(Get-CimInstance Win32_Service -Filter "Name='AegisMutationBroker'" -ErrorAction Stop)
+        foreach ($service in $mutationServices) {
+            if ([string]::IsNullOrWhiteSpace($service.PathName) -or $service.PathName -notmatch [regex]::Escape($brokerExe)) {
+                throw "The installed mutation service does not reference the expected release broker binary."
+            }
+        }
+        $brokerProcesses = @(Get-CimInstance Win32_Process -Filter "Name='aegis-mutation-broker.exe'" -ErrorAction Stop)
         foreach ($process in $brokerProcesses) {
-            $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess $process.Id -ErrorAction SilentlyContinue)
+            if ([string]::IsNullOrWhiteSpace($process.ExecutablePath)) {
+                throw "The mutation broker executable path could not be verified."
+            }
+            if (-not (Test-AegisProgramPath ([string]$process.ExecutablePath))) {
+                throw "A mutation broker process is running from an unexpected executable path."
+            }
+            $listeners = @(Get-NetTCPConnection -State Listen -OwningProcess ([int]$process.ProcessId) -ErrorAction Stop)
             if ($listeners.Count -gt 0) {
                 throw "The mutation broker unexpectedly has a TCP listener."
             }
         }
     }
-    else {
-        throw "Get-NetTCPConnection is required for the no-mutation-broker-listener check."
+    catch {
+        if ($_.Exception.Message -match "unexpectedly has a TCP listener|expected release broker|unexpected executable path|executable path could not") {
+            throw
+        }
+        throw "Process and TCP inspection failed closed: $($_.Exception.Message)"
     }
 }
 finally {
