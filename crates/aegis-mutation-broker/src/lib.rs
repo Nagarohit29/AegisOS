@@ -7,9 +7,10 @@
 //! the handle-pinned Windows adapter; this crate does not create a second
 //! policy engine or audit journal.
 
+#[cfg(windows)]
+use aegis_core::AuditSink;
 use aegis_core::{
-    AuditEvent, AuditPhase, AuditSink, Capability, FilesystemMutationAction, MutationPlan,
-    PolicyDecision,
+    AuditEvent, AuditPhase, Capability, FilesystemMutationAction, MutationPlan, PolicyDecision,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
