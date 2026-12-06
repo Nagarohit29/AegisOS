@@ -991,7 +991,14 @@ mod tests {
     fn protected_os_and_approved_root_escape_fail_closed() {
         let broker = MutationBroker::new(config(true));
         let peer = PipePeerIdentity::authenticated_local("S-1-5-21-100");
+        #[cfg(windows)]
         let protected = request(PathBuf::from(r"C:\Windows\AegisOS"));
+        #[cfg(not(windows))]
+        let mut protected = request(test_root());
+        #[cfg(not(windows))]
+        {
+            protected.protected_os = true;
+        }
         assert_eq!(
             broker.authorize(&protected, &peer, 1_000),
             Err(BrokerError::ProtectedOsTarget)
