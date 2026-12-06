@@ -267,6 +267,13 @@ impl QuarantineStore {
         Ok(reconciled)
     }
 
+    /// Startup boundary used by the mutation runtime and isolated broker.
+    /// Prepared records are reconciled only when their payload still matches;
+    /// ambiguous or tampered records remain fail-closed.
+    pub fn recover_on_startup(&self) -> Result<usize, QuarantineError> {
+        self.reconcile_prepared_records()
+    }
+
     pub(crate) fn payload_path_for_runtime(
         &self,
         operation_id: &str,

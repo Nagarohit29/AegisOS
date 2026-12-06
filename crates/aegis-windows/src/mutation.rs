@@ -60,6 +60,18 @@ impl WindowsMutationAdapter {
         Self
     }
 
+    /// Apply one already-authorized plan through the handle-pinned adapter.
+    /// Policy, approval, audit intent, and transaction recovery remain outside
+    /// this low-level OS adapter.
+    pub fn apply(&self, plan: &MutationPlan) -> Result<(), WindowsMutationError> {
+        match plan.action {
+            FilesystemMutationAction::Create => self.create(plan),
+            FilesystemMutationAction::Replace => self.replace(plan),
+            FilesystemMutationAction::Move => self.move_same_volume(plan),
+            FilesystemMutationAction::Delete => self.quarantine_delete(plan),
+        }
+    }
+
     pub fn inspect_path(
         &self,
         path: &Path,

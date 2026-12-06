@@ -26,6 +26,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aegis-mutation-broker"
+version = "0.1.0"
+dependencies = [
+ "aegis-audit",
+ "aegis-core",
+ "aegis-runtime",
+ "aegis-windows",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys",
+]
+
+[[package]]
 name = "aegis-protocol"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,32 @@
+[package]
+name = "aegis-mutation-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aegis-mutation-broker"
+path = "src/main.rs"
+
+[dependencies]
+aegis-audit = { path = "../aegis-audit" }
+aegis-core = { path = "../aegis-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+aegis-runtime = { path = "../aegis-runtime" }
+
+[target.'cfg(windows)'.dependencies]
+aegis-windows = { path = "../aegis-windows" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }

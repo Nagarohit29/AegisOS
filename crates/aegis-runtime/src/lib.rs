@@ -30,8 +30,6 @@ use crate::quarantine::{QuarantineError, QuarantineStore};
 use crate::request_context::AuthenticatedRequestContext;
 use crate::session_context::SessionContext;
 use crate::staging::{StageError, StageStore};
-#[cfg(windows)]
-use aegis_core::MutationPlatform;
 use aegis_core::{
     AgentId, AgentPolicy, AuditEvent, AuditJournal, AuditPhase, AuditSink, Capability,
     FilesystemMutationAction, FilesystemPreviewAction, MutationPathIdentity, MutationPlan,
@@ -86,18 +84,26 @@ impl MutationRuntime {
         .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))?;
         let transactions = MutationTransactionStore::new(root.join("transactions"))?;
 
-        transactions.recover_on_startup()?;
-        quarantine.reconcile_prepared_records().map_err(|error| {
-            std::io::Error::other(format!("quarantine recovery failed: {error:?}"))
-        })?;
-
-        Ok(Self {
+        let runtime = Self {
             stage,
             quarantine,
             transactions,
             active_mutation: AtomicBool::new(false),
             deadline_ms,
-        })
+        };
+        runtime.recover_on_startup()?;
+        Ok(runtime)
+    }
+
+    /// Recover unfinished transaction and quarantine records before accepting
+    /// another mutation. Recovery only marks ambiguous work for review; it
+    /// never replays an OS operation automatically.
+    pub fn recover_on_startup(&self) -> std::io::Result<()> {
+        self.transactions.recover_on_startup()?;
+        self.quarantine.recover_on_startup().map_err(|error| {
+            std::io::Error::other(format!("quarantine recovery failed: {error:?}"))
+        })?;
+        Ok(())
     }
 
     fn deadline_exceeded(&self, started_at_unix_ms: u128) -> bool {
@@ -1048,13 +1054,7 @@ impl ReadOnlyPlatform for NativeWindowsPlatform {
 
     fn filesystem_mutation(&self, plan: &MutationPlan) -> Result<Value, PlatformError> {
         let adapter = aegis_windows::WindowsMutationAdapter::new();
-        let result = match plan.action {
-            FilesystemMutationAction::Create => adapter.create(plan),
-            FilesystemMutationAction::Replace => adapter.replace(plan),
-            FilesystemMutationAction::Move => adapter.move_same_volume(plan),
-            FilesystemMutationAction::Delete => adapter.quarantine_delete(plan),
-        };
-        result.map_err(|error| {
+        adapter.apply(plan).map_err(|error| {
             let code = match error.code {
                 "approved_root_violation" => "target_outside_approved_root",
                 "protected_path" => "protected_os_mutation_disabled",

@@ -27,6 +27,10 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Windows adapter mutation harness failed with exit code $LASTEXITCODE"
     }
+    & $cargoExe test -p aegis-mutation-broker --all-targets -- --nocapture
+    if ($LASTEXITCODE -ne 0) {
+        throw "Mutation broker boundary harness failed with exit code $LASTEXITCODE"
+    }
 }
 finally {
     Pop-Location
@@ -35,3 +39,4 @@ finally {
 Write-Host "isolated_mutation_harness=passed"
 Write-Host "installed_service_mutation=not-run"
 Write-Host "installed_service_replacement=not-run"
+Write-Host "installed_mutation_gate=disabled-by-default"
