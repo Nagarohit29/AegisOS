@@ -438,11 +438,11 @@ mod tests {
 
     #[test]
     fn rejects_unverifiable_source() {
-        let result = plan(
-            PathBuf::from(r"C:\does-not-exist\aegis.msi"),
-            InstallScope::User,
-        )
-        .validate();
+        #[cfg(windows)]
+        let source = PathBuf::from(r"C:\does-not-exist\aegis.msi");
+        #[cfg(not(windows))]
+        let source = PathBuf::from("/aegis-package-source-does-not-exist/aegis.msi");
+        let result = plan(source, InstallScope::User).validate();
         assert!(matches!(result, Err(PackageError::SourceUnavailable)));
     }
 
