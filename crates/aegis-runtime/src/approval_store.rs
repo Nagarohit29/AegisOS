@@ -227,6 +227,15 @@ impl ApprovalStore {
         records
     }
 
+    pub fn get(&self, id: &str) -> Option<ApprovalRecordView> {
+        self.records.get(id).map(|record| ApprovalRecordView {
+            id: id.to_owned(),
+            binding: record.binding.clone(),
+            expires_at_unix_ms: record.expires_at_unix_ms,
+            consumed: record.consumed,
+        })
+    }
+
     pub fn issue(
         &mut self,
         binding: ApprovalBinding,
@@ -633,6 +642,57 @@ mod tests {
         assert_eq!(
             store.consume(&issued.id, &issued.secret, &expected, 61_000),
             Err(ApprovalError::Expired)
+        );
+    }
+
+    #[test]
+    fn lookup_by_id_returns_only_the_requested_record() {
+        let mut store = ApprovalStore::new();
+        let first_binding = binding("agent-1", "a");
+        let second_binding = binding("agent-2", "b");
+        let first = store.issue(first_binding.clone(), 1_000, 60_000).unwrap();
+        let _second = store.issue(second_binding, 1_000, 60_000).unwrap();
+
+        let record = store.get(&first.id).unwrap();
+        assert_eq!(record.id, first.id);
+        assert_eq!(record.binding, first_binding);
+        assert!(!record.consumed);
+        assert!(store.get("missing").is_none());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark; run with --release --ignored --nocapture"]
+    fn approval_lookup_scaling_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut store = ApprovalStore::new();
+        let mut issued = Vec::with_capacity(256);
+        for index in 0..256 {
+            let binding = binding("agent-1", &format!("{index:064x}"));
+            issued.push(store.issue(binding, 1_000, 60_000).unwrap());
+        }
+        let target_id = issued.last().unwrap().id.clone();
+
+        let started = Instant::now();
+        for _ in 0..512 {
+            black_box(
+                store
+                    .list()
+                    .into_iter()
+                    .find(|record| record.id == target_id),
+            );
+        }
+        let list_total_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let started = Instant::now();
+        for _ in 0..512 {
+            black_box(store.get(&target_id));
+        }
+        let indexed_total_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+
+        println!(
+            "approval_lookup_list_total_us={list_total_us:.3} approval_lookup_indexed_total_us={indexed_total_us:.3} records=256 iterations=512"
         );
     }
 

@@ -158,11 +158,7 @@ impl MutationSessionStore {
 
         let mut approvals =
             ApprovalStore::load(&self.approval_directory).map_err(|_| SessionError::Storage)?;
-        let record = approvals
-            .list()
-            .into_iter()
-            .find(|record| record.id == approval_id)
-            .ok_or(SessionError::NotFound)?;
+        let record = approvals.get(approval_id).ok_or(SessionError::NotFound)?;
         if record.binding != *expected_binding {
             return Err(SessionError::BindingMismatch);
         }

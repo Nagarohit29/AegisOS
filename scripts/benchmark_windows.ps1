@@ -56,6 +56,11 @@ $benchmarks = @(
         MetricPattern = "mutation_permit_p50_us="
     },
     @{
+        Package = "aegis-runtime"
+        Test = "approval_lookup_scaling_benchmark"
+        MetricPattern = "approval_lookup_list_total_us="
+    },
+    @{
         Package = "aegis-mutation-broker"
         Test = "mutation_broker_authorization_latency_benchmark"
         MetricPattern = "mutation_broker_authorization_p50_us="
@@ -84,7 +89,7 @@ try {
         }
         foreach ($line in $output) {
             $text = [string]$line
-            if ($text -match "append_ms=|records_before_append=|mutation_dispatch_p|mutation_permit_p|mutation_broker_authorization_p") {
+            if ($text -match "append_ms=|records_before_append=|mutation_dispatch_p|mutation_permit_p|approval_lookup_|mutation_broker_authorization_p") {
                 $results.Add($text)
             }
         }
