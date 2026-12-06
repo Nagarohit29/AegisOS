@@ -5,10 +5,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[dependencies]
-aegis-core = { path = "../aegis-core" }
-
 [target.'cfg(windows)'.dependencies]
+aegis-core = { path = "../aegis-core" }
 serde.workspace = true
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

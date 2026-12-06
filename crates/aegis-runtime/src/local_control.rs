@@ -272,6 +272,7 @@ pub fn current_process_session_id() -> io::Result<u32> {
     ))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn validate_local_peer_identity(expected_sid: &str, peer_sid: Option<&str>) -> io::Result<()> {
     match peer_sid {
         Some(peer_sid) if peer_sid == expected_sid => Ok(()),
