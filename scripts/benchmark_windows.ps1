@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $cargoExe)) {
     throw "Rust Cargo was not found at $cargoExe"
 }
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $repoRoot "project-docs\BENCHMARK_WINDOWS.txt"
+$OutputPath = Join-Path $repoRoot "target\benchmarks\BENCHMARK_WINDOWS.txt"
 }
 
 if (-not $SkipReleaseBuild) {
@@ -50,6 +50,10 @@ $benchmarks = @(
     @{
         Package = "aegis-runtime"
         Test = "mutation_permit_latency_benchmark"
+    },
+    @{
+        Package = "aegis-mutation-broker"
+        Test = "mutation_broker_authorization_latency_benchmark"
     }
 )
 
@@ -67,7 +71,7 @@ try {
         }
         foreach ($line in $output) {
             $text = [string]$line
-            if ($text -match "append_ms=|records_before_append=|mutation_dispatch_p|mutation_permit_p") {
+            if ($text -match "append_ms=|records_before_append=|mutation_dispatch_p|mutation_permit_p|mutation_broker_authorization_p") {
                 $results.Add($text)
             }
         }

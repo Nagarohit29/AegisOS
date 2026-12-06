@@ -43,7 +43,7 @@ jobs:
         run: cargo test --workspace
 
   windows-static:
-    name: windows static validation
+    name: windows integration gate
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -59,7 +59,7 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Validate Windows scripts
+      - name: Validate Windows integration invariants
         shell: pwsh
         run: ./scripts/verify_ci_windows.ps1
 

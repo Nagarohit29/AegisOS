@@ -1014,6 +1014,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual release benchmark; run with --release --ignored --nocapture"]
+    fn mutation_broker_authorization_latency_benchmark() {
+        use std::time::Instant;
+
+        let broker = MutationBroker::new(config(true));
+        let request = request(test_root());
+        let peer = PipePeerIdentity::authenticated_local("S-1-5-21-100");
+        let mut samples = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let started = Instant::now();
+            assert!(broker.authorize(&request, &peer, 1_000).is_ok());
+            samples.push(started.elapsed().as_micros() as u64);
+        }
+        samples.sort_unstable();
+        let percentile =
+            |percent: usize| samples[(samples.len() * percent / 100).min(samples.len() - 1)];
+        println!(
+            "mutation_broker_authorization_p50_us={} mutation_broker_authorization_p95_us={} mutation_broker_authorization_p99_us={}",
+            percentile(50),
+            percentile(95),
+            percentile(99)
+        );
+    }
+
+    #[test]
     fn restart_recovery_marks_inflight_transaction_without_replaying() {
         let root = std::env::temp_dir().join(format!(
             "aegisos-mutation-broker-recovery-{}",
