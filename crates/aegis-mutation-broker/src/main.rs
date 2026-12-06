@@ -1,10 +1,16 @@
-use aegis_audit::pipe::{BrokerAuditClient, DEFAULT_PIPE_NAME as AUDIT_PIPE_NAME};
-use aegis_mutation_broker::{BrokerConfig, DEFAULT_PIPE_NAME, MutationBroker};
+#[cfg(windows)]
+use aegis_audit::pipe::BrokerAuditClient;
+use aegis_audit::pipe::DEFAULT_PIPE_NAME as AUDIT_PIPE_NAME;
+use aegis_mutation_broker::DEFAULT_PIPE_NAME;
+#[cfg(windows)]
+use aegis_mutation_broker::{BrokerConfig, MutationBroker};
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(windows)]
 use std::sync::{Arc, atomic::AtomicBool};
 
 #[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct BrokerArguments {
     data_dir: PathBuf,
     client_sid: String,
