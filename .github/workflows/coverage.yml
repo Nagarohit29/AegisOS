@@ -1,0 +1,91 @@
+name: Coverage
+
+'on':
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: Windows Rust and Python coverage
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out history for the changed-line comparison
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Rust with LLVM tools
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - name: Install pinned coverage tools
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov.zip'
+          $bin = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov'
+          Invoke-WebRequest -Uri 'https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-pc-windows-msvc.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'dd6d75f0819ff6249a023d01d346fd82abe945ecee5157081ac6b326de6449e2') {
+            throw 'Unexpected cargo-llvm-cov archive checksum'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $bin
+          $bin >> $env:GITHUB_PATH
+          $requirements = Join-Path $env:RUNNER_TEMP 'coverage.txt'
+          'coverage==7.18.0 --hash=sha256:06a9051f33f4cf66f7ef1764ec080ab15b6ecbbfcaf02acadc92d92daac7d796 --hash=sha256:b4f867fe47373534b6caed43cbe3882a0f14766aa272e448a1cfc78595538185' | Set-Content -Encoding ascii -LiteralPath $requirements
+          python -I -m pip install --only-binary=:all: --require-hashes -r $requirements
+
+      - name: Measure the Windows Rust workspace
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/coverage | Out-Null
+          cargo llvm-cov --workspace --locked --lcov --remap-path-prefix --output-path target/coverage/rust.lcov
+
+      - name: Measure Python unit tests
+        shell: pwsh
+        run: |
+          python -E -s -B -m coverage run -m unittest discover -s scripts -p 'test_*.py'
+          if ($LASTEXITCODE) { throw 'Python tests failed' }
+          python -E -s -B -m coverage xml
+          if ($LASTEXITCODE) { throw 'Python XML export failed' }
+          python -E -s -B -m coverage lcov -o target/coverage/python.lcov
+
+      - name: Check coverage of changed executable lines
+        id: report
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ($env:BASE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Missing comparison revision' }
+          git diff --no-ext-diff --no-textconv --no-color --unified=0 --output=target/coverage/changes.diff $env:BASE_SHA HEAD -- crates scripts
+          if ($LASTEXITCODE) { throw 'Could not compare revisions' }
+          python -I -B scripts/report_coverage.py
+          $result = $LASTEXITCODE
+          Get-Content -LiteralPath target/coverage/summary.md >> $env:GITHUB_STEP_SUMMARY
+          exit $result
+
+      - name: Publish coverage reports
+        if: ${{ !cancelled() && steps.report.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-coverage
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            target/coverage/rust.lcov
+            target/coverage/python.xml
+            target/coverage/python.lcov
+            target/coverage/summary.md
