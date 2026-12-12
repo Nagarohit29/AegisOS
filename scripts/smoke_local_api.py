@@ -9,24 +9,59 @@ import re
 import socket
 import subprocess
 import time
-import urllib.error
-import urllib.request
+from http.client import HTTPConnection
 from pathlib import Path
 
+from gateway_test_support import (
+    GATEWAY_HOST, GATEWAY_PORT, isolated_store, request, require_plain_path, test_agents,
+)
 
-def request(url, body, headers):
-    req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+
+def release_cli():
+    target = Path(__file__).resolve(strict=True).parents[1] / "target"
+    cli = target / "release" / ("aegisctl.exe" if os.name == "nt" else "aegisctl")
+    for path in (target, cli.parent, cli):
+        require_plain_path(path)
+    if not cli.is_file():
+        raise ValueError("missing release CLI")
+    return cli
+
+
+def check_redirected_enrollment():
+    store = isolated_store()
+    result = subprocess.run(
+        [release_cli(), "agent", "create"],
+        input="Redirected smoke test\nsystem_info_read\nENROLL\n",
+        text=True, capture_output=True, timeout=5, check=False,
+    )
+    if (result.returncode != 1 or "interactive terminal" not in result.stderr
+            or re.search(r"[0-9a-f]{64}", result.stdout + result.stderr, re.I)
+            or any(store.iterdir())):
+        raise RuntimeError("redirected enrollment did not fail safely")
+
+
+def check_session_refusal(headers, expected_status, expected_code):
+    """Keep credentials on loopback and never print response data on failure."""
+    connection = HTTPConnection(GATEWAY_HOST, GATEWAY_PORT, timeout=3)
     try:
-        with urllib.request.urlopen(req, timeout=3) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        payload = error.read().decode("utf-8")
-        return error.code, json.loads(payload)
+        path = "/v1/approval-session?plan_hash=" + "a" * 64
+        connection.request("GET", path, headers=headers)
+        with connection.getresponse() as response:
+            assert response.status == expected_status, "unexpected session lookup status"
+            assert response.getheader("Cache-Control") == "no-store"
+            body = response.read(4097)
+            assert len(body) <= 4096, "oversized session denial"
+            payload = json.loads(body)
+            assert payload["error"]["code"] == expected_code
+            assert "data" not in payload
+            assert not re.search(rb"session_id|secret|[0-9a-f]{64}", body, re.I)
+    finally:
+        connection.close()
 
 
-def raw_http_status(port, request_bytes):
+def raw_http_status(request_bytes):
     """Send one deliberately raw HTTP/1.1 request and return its status."""
-    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+    with socket.create_connection((GATEWAY_HOST, GATEWAY_PORT), timeout=3) as connection:
         connection.settimeout(3)
         connection.sendall(request_bytes)
         response = bytearray()
@@ -41,14 +76,14 @@ def raw_http_status(port, request_bytes):
 
     status_line = bytes(response).split(b"\r\n", 1)[0]
     match = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: .*)?", status_line)
-    assert match, f"gateway returned no valid HTTP status line: {status_line!r}"
+    assert match, "gateway returned no valid HTTP status line"
     return int(match.group(1))
 
 
-def raw_connection_close_seconds(port, request_bytes):
+def raw_connection_close_seconds(request_bytes):
     """Send an incomplete header and measure the server's connection deadline."""
     started = time.monotonic()
-    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+    with socket.create_connection((GATEWAY_HOST, GATEWAY_PORT), timeout=3) as connection:
         connection.settimeout(13)
         connection.sendall(request_bytes)
         response = bytearray()
@@ -57,16 +92,14 @@ def raw_connection_close_seconds(port, request_bytes):
             if not chunk:
                 break
             response.extend(chunk)
-    assert not response, f"unexpected response to an incomplete header: {bytes(response)!r}"
+    assert not response, "unexpected response to an incomplete header"
     return time.monotonic() - started
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--token-output", required=True, type=Path)
-    parser.add_argument("--store-dir", required=True, type=Path)
-    parser.add_argument("--cli", required=True, type=Path)
-    parser.add_argument("--port", type=int, default=37651)
+    if not __debug__:
+        raise RuntimeError("smoke checks require Python assertions")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--expected-system-status", type=int, default=501)
     parser.add_argument("--expect-process-list", action="store_true")
     parser.add_argument("--check-connection-timeout", action="store_true")
@@ -78,92 +111,82 @@ def main():
     if not 1 <= args.load_workers <= 16:
         parser.error("--load-workers must be between 1 and 16")
 
-    enrollment_output = args.token_output.read_text()
-    token = next(
-        (line.strip() for line in enrollment_output.splitlines()
-         if re.fullmatch(r"[0-9a-f]{64}", line.strip())),
-        None,
-    )
-    agent_id_match = re.search(r"^\s*ID:\s*([0-9a-f]{32})\s*$", enrollment_output, re.MULTILINE)
-    assert token and agent_id_match, "enrollment output must contain an agent ID and one-time token"
-    agent_id = agent_id_match.group(1)
-
-    for record in args.store_dir.glob("*.json"):
-        assert token not in record.read_text(), "plaintext token was persisted"
-
-    url = f"http://127.0.0.1:{args.port}/v1/operations"
+    check_redirected_enrollment()
+    [(agent_id, token)] = test_agents(1, process_list=args.expect_process_list)
     body = json.dumps({
         "api_version": 1,
         "request_id": "smoke-system-info",
         "operation": "system_info",
     })
     base_headers = {
-        "Host": f"127.0.0.1:{args.port}",
+        "Host": f"{GATEWAY_HOST}:{GATEWAY_PORT}",
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
     }
 
-    status, payload = request(url, body, base_headers)
-    assert status == args.expected_system_status, (status, payload)
+    status, payload = request(body, base_headers)
+    assert status == args.expected_system_status, status
     if status == 501:
         assert payload["error"]["code"] == "unsupported_platform"
     else:
-        assert payload["status"] == "ok" and isinstance(payload.get("data"), dict), payload
+        assert payload["status"] == "ok" and isinstance(payload.get("data"), dict)
 
     utf8_headers = dict(base_headers)
     utf8_headers["Content-Type"] = "application/json; charset=utf-8"
-    assert request(url, body, utf8_headers)[0] == args.expected_system_status
+    assert request(body, utf8_headers)[0] == args.expected_system_status
 
     invalid_content_type = dict(base_headers)
     invalid_content_type["Content-Type"] = "application/jsonp"
-    assert request(url, body, invalid_content_type)[0] == 415
+    assert request(body, invalid_content_type)[0] == 415
 
     denied_body = json.dumps({
         "api_version": 1,
         "request_id": "smoke-ungranted",
         "operation": "process_list",
     })
-    denied_status, denied_payload = request(url, denied_body, base_headers)
+    denied_status, denied_payload = request(denied_body, base_headers)
     if args.expect_process_list:
-        assert denied_status == 200 and denied_payload["status"] == "ok", (denied_status, denied_payload)
+        assert denied_status == 200 and denied_payload["status"] == "ok", denied_status
         processes = denied_payload["data"]["processes"]
         assert isinstance(processes, list) and len(processes) <= 4096
         assert isinstance(denied_payload["data"]["truncated"], bool)
     else:
-        assert denied_status == 403, (denied_status, denied_payload)
+        assert denied_status == 403, denied_status
         assert denied_payload["error"]["code"] == "capability_not_granted"
 
     bad_host = dict(base_headers)
-    bad_host["Host"] = f"attacker.invalid:{args.port}"
-    assert request(url, body, bad_host)[0] == 403
+    bad_host["Host"] = f"attacker.invalid:{GATEWAY_PORT}"
+    assert request(body, bad_host)[0] == 403
 
     browser_origin = dict(base_headers)
     browser_origin["Origin"] = "https://attacker.invalid"
-    assert request(url, body, browser_origin)[0] == 403
+    assert request(body, browser_origin)[0] == 403
 
     no_auth = dict(base_headers)
     no_auth.pop("Authorization")
-    assert request(url, body, no_auth)[0] == 401
+    assert request(body, no_auth)[0] == 401
+    check_session_refusal(no_auth, 401, "unauthorized")
+    check_session_refusal(base_headers, 403, "capability_not_granted")
 
-    # Exercise framing rules using raw HTTP because urllib normalizes headers.
+    # Exercise framing rules using raw HTTP to control duplicate headers.
     raw_prefix = (
         f"POST /v1/operations HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{args.port}\r\n"
+        f"Host: {GATEWAY_HOST}:{GATEWAY_PORT}\r\n"
         "Content-Type: application/json\r\n"
         f"Authorization: Bearer {token}\r\n"
     ).encode("ascii")
     body_bytes = body.encode("utf-8")
     missing_length = raw_prefix + b"\r\n"
-    assert raw_http_status(args.port, missing_length) == 400
+    assert raw_http_status(missing_length) == 400
 
     invalid_length = raw_prefix + b"Content-Length: invalid\r\n\r\n"
-    assert raw_http_status(args.port, invalid_length) == 400
+    assert raw_http_status(invalid_length) == 400
 
     oversized_length = (
         raw_prefix
         + b"Content-Length: 32769\r\n\r\n"
     )
-    assert raw_http_status(args.port, oversized_length) == 413
+    assert raw_http_status(oversized_length) == 413
 
     identical_lengths = (
         raw_prefix
@@ -171,7 +194,7 @@ def main():
         + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, identical_lengths) == args.expected_system_status
+    assert raw_http_status(identical_lengths) == args.expected_system_status
 
     conflicting_lengths = (
         raw_prefix
@@ -179,7 +202,7 @@ def main():
         + f"Content-Length: {len(body_bytes) + 1}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, conflicting_lengths) == 400
+    assert raw_http_status(conflicting_lengths) == 400
 
     chunked_body = (
         f"{len(body_bytes):X}\r\n".encode("ascii")
@@ -191,18 +214,18 @@ def main():
         + b"Transfer-Encoding: chunked\r\n\r\n"
         + chunked_body
     )
-    assert raw_http_status(args.port, transfer_encoded) == 400
+    assert raw_http_status(transfer_encoded) == 400
 
     # Duplicate security-sensitive headers must not be merged or ambiguously
     # accepted. Hyper may reject a duplicate Host before routing (400), while
     # the gateway's explicit Host check returns 403 when it reaches the handler.
-    host_line = f"Host: 127.0.0.1:{args.port}\r\n".encode("ascii")
+    host_line = f"Host: {GATEWAY_HOST}:{GATEWAY_PORT}\r\n".encode("ascii")
     duplicate_host = (
         raw_prefix.replace(host_line, host_line + host_line, 1)
         + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, duplicate_host) in (400, 403)
+    assert raw_http_status(duplicate_host) in (400, 403)
 
     duplicate_content_type = (
         raw_prefix
@@ -210,7 +233,7 @@ def main():
         + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, duplicate_content_type) == 415
+    assert raw_http_status(duplicate_content_type) == 415
 
     duplicate_authorization = (
         raw_prefix
@@ -218,7 +241,7 @@ def main():
         + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, duplicate_authorization) == 401
+    assert raw_http_status(duplicate_authorization) == 401
 
     duplicate_origin = (
         raw_prefix
@@ -227,14 +250,14 @@ def main():
         + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
         + body_bytes
     )
-    assert raw_http_status(args.port, duplicate_origin) == 403
+    assert raw_http_status(duplicate_origin) == 403
 
     if args.check_connection_timeout:
         incomplete_header = (
             f"POST /v1/operations HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{args.port}\r\n"
+            f"Host: {GATEWAY_HOST}:{GATEWAY_PORT}\r\n"
         ).encode("ascii")
-        elapsed = raw_connection_close_seconds(args.port, incomplete_header)
+        elapsed = raw_connection_close_seconds(incomplete_header)
         assert 8.0 <= elapsed <= 12.5, f"connection deadline was {elapsed:.2f}s"
 
     load_summary = None
@@ -246,10 +269,10 @@ def main():
                 "operation": "system_info",
             })
             started = time.monotonic()
-            load_status, load_payload = request(url, load_body, base_headers)
+            load_status, load_payload = request(load_body, base_headers)
             elapsed_ms = (time.monotonic() - started) * 1000
             assert load_status == 200 and load_payload.get("status") == "ok", (
-                index, load_status, load_payload
+                index, load_status
             )
             return elapsed_ms
 
@@ -268,25 +291,22 @@ def main():
 
     # Revoke through the real CLI and verify the running gateway reloads the
     # credential store on the next request without needing a restart.
-    env = os.environ.copy()
-    if os.name == "nt":
-        env["LOCALAPPDATA"] = str(args.store_dir.parent.parent)
-    else:
-        env["XDG_DATA_HOME"] = str(args.store_dir.parent.parent)
     revoked = subprocess.run(
-        [str(args.cli), "agent", "revoke", agent_id],
+        [release_cli(), "agent", "revoke", agent_id],
         input=f"REVOKE {agent_id}\n",
         text=True,
         capture_output=True,
-        env=env,
         timeout=5,
         check=True,
     )
     assert "Agent revoked" in revoked.stdout
-    assert request(url, body, base_headers)[0] == 401
+    assert request(body, base_headers)[0] == 401
+    check_session_refusal(base_headers, 401, "unauthorized")
 
     print("Local API smoke checks passed:")
+    print("- redirected CLI enrollment refused without creating credentials")
     print("- bearer token authentication")
+    print("- session lookup denied without credentials, with read-only grants and after revocation")
     if args.expect_process_list:
         print("- native process-list operation and bounded response")
     else:

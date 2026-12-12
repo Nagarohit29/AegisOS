@@ -334,35 +334,41 @@ mod tests {
 
     #[test]
     fn cancellation_stops_a_running_child() {
-        let executable = if cfg!(windows) {
-            PathBuf::from(std::env::var_os("ComSpec").unwrap())
-        } else {
-            PathBuf::from("/bin/sh")
-        };
-        let args = if cfg!(windows) {
-            vec![
-                "/d".into(),
-                "/c".into(),
-                "ping 127.0.0.1 -n 10 > nul".into(),
-            ]
-        } else {
-            vec!["-c".into(), "sleep 10".into()]
-        };
-        let spec = ProcessSpec {
-            executable,
-            args,
-            working_directory: None,
-            environment: EnvironmentOverlay::default(),
-            timeout: Duration::from_secs(30),
-            output_limit_bytes: 1024,
-        };
+        // Run one child directly. A shell can exit early when ping is unavailable
+        // or leave a grandchild holding the output pipes after cancellation.
+        const CHILD: &str = "AEGISOS_TEST_CANCEL_CHILD";
+        let ready_path =
+            |nonce: u64| std::env::temp_dir().join(format!("aegisos-cancel-{nonce:016x}.ready"));
+        if let Ok(nonce) = std::env::var(CHILD) {
+            std::fs::File::create_new(ready_path(nonce.parse().unwrap())).unwrap();
+            thread::sleep(Duration::from_secs(30));
+            panic!("test child was never cancelled");
+        }
+
+        let nonce = getrandom::u64().unwrap();
+        let ready = ready_path(nonce);
+        let mut spec = ProcessSpec::new(std::env::current_exe().unwrap());
+        spec.args = vec![
+            "--exact".into(),
+            "process_execution::tests::cancellation_stops_a_running_child".into(),
+        ];
+        spec.environment
+            .insert(CHILD, nonce.to_string(), false)
+            .unwrap();
         let cancellation = ProcessCancellation::new();
         let worker_cancellation = cancellation.clone();
-        let worker = std::thread::spawn(move || spec.run_with_cancellation(&worker_cancellation));
-        std::thread::sleep(Duration::from_millis(100));
+        let worker = thread::spawn(move || spec.run_with_cancellation(&worker_cancellation));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let started = ready.exists() && !worker.is_finished();
         cancellation.cancel();
         let result = worker.join().unwrap().unwrap();
+        std::fs::remove_file(ready).expect("child did not signal readiness");
+        assert!(started);
         assert!(result.cancelled);
         assert!(!result.timed_out);
+        assert!(!result.success);
     }
 }

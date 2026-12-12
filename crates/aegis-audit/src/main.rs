@@ -175,12 +175,7 @@ fn run_console(config: BrokerConfig) -> std::io::Result<()> {
     let store = open_store(&config)?;
     println!("AegisOS audit broker ready on {}", config.pipe_name);
     println!("Console test mode only; client SID: {}", config.client_sid);
-    serve_named_pipe(
-        store,
-        &config.pipe_name,
-        &config.client_sid,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
+    aegis_audit::pipe::serve_console_named_pipe(store, &config.pipe_name, &config.client_sid)
 }
 
 #[cfg(windows)]

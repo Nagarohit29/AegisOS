@@ -1,0 +1,169 @@
+# Shared by the four gateway runners. Only the runner that created a fresh
+# directory receives a cleanup path. Never reuse a PID-based test store.
+function New-GatewayTestRoot {
+    param([int]$Port, [switch]$InstalledBroker)
+    $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    if ($listeners | Where-Object { $_.Port -eq $Port }) {
+        throw "Port $Port is already in use."
+    }
+    $pipes = [IO.Directory]::GetFiles('\\.\pipe\')
+    if ($pipes -contains '\\.\pipe\AegisOS.Control.v1' -or
+        (-not $InstalledBroker -and $pipes -contains '\\.\pipe\AegisOS.Audit.v1')) {
+        throw "Conflicting gateway or audit pipe."
+    }
+    $name = "AegisOS-GatewayTest-" + [Guid]::NewGuid().ToString("N")
+    $root = Join-Path ([IO.Path]::GetTempPath()) $name
+    return (New-Item -ItemType Directory -Path $root -ErrorAction Stop).FullName
+}
+
+function Assert-GatewayTestListener {
+    param([System.Diagnostics.Process]$Gateway, [int]$Port)
+    if ($Port -ne 37652) { throw "Expected the dedicated gateway test port." }
+    $listener = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+    if ($Gateway.HasExited -or $listener.Count -ne 1 -or
+        $listener[0].LocalAddress -ne "127.0.0.1" -or $listener[0].OwningProcess -ne $Gateway.Id) {
+        throw "Cannot verify the gateway's loopback listener."
+    }
+    # The audit broker is required. The read-only gateway must start without
+    # an activation endpoint or any approval state in the fresh test profile.
+    $controlPipe = [IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\AegisOS.Control.v1'
+    $approvalStore = Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'AegisOS\approvals') -ErrorAction Stop
+    if ($controlPipe -or $approvalStore) {
+        throw "Unexpected approval infrastructure. Control pipe=$controlPipe, approval store=$approvalStore."
+    }
+}
+
+function Remove-GatewayTestRoot {
+    param([Parameter(Mandatory=$true)][string]$Root)
+    $directory = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+    $temp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath()) -Force).FullName.TrimEnd('\')
+    if (-not $directory.PSIsContainer -or $directory.Parent.FullName -ne $temp -or
+        $directory.Name -cnotmatch '^AegisOS-GatewayTest-[0-9a-f]{32}$' -or
+        ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to remove an unexpected test path."
+    }
+    # Check each directory before descending, including on Windows PowerShell 5.1.
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($directory.FullName)
+    while ($pending.Count) {
+        foreach ($item in (Get-ChildItem -LiteralPath $pending.Pop() -Force -ErrorAction Stop)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to clean up a test tree containing a reparse point."
+            }
+            if ($item.PSIsContainer) { $pending.Push($item.FullName) }
+        }
+    }
+    Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
+}
+
+# Shared by the console and installed-broker runners. The caller retains its
+# process handle so the original finally block owns cleanup even on failure.
+function Wait-AegisTestGateway {
+    param([System.Diagnostics.Process]$Gateway, [int]$Port)
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        $Gateway.Refresh()
+        if ($Gateway.HasExited) { throw "Gateway exited during startup." }
+        $tcp = [System.Net.Sockets.TcpClient]::new()
+        try {
+            $tcp.Connect("127.0.0.1", $Port)
+            return
+        }
+        catch { Start-Sleep -Milliseconds 50 }
+        finally { $tcp.Dispose() }
+    }
+    throw "Gateway did not start on loopback port $Port."
+}
+
+function Wait-AegisTestAuditPipe {
+    param([System.Diagnostics.Process]$Broker)
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        $Broker.Refresh()
+        if ($Broker.HasExited) { throw "Audit broker exited during startup." }
+        $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(".", "AegisOS.Audit.v1", [System.IO.Pipes.PipeDirection]::InOut)
+        try {
+            $pipe.Connect(100)
+            return
+        }
+        catch { Start-Sleep -Milliseconds 50 }
+        finally { $pipe.Dispose() }
+    }
+    throw "Audit broker named pipe did not become available."
+}
+
+# Windows can expand an 8.3 TEMP alias when creating the test root. Give
+# Python the same parent, without deriving its trust boundary from LOCALAPPDATA.
+function Invoke-AegisTestClient {
+    param([Parameter(Mandatory=$true)][scriptblock]$Launch)
+    $previousTemp = $env:TMPDIR
+    try {
+        $env:TMPDIR = [IO.Path]::GetTempPath()
+        & $Launch
+    }
+    finally {
+        $env:TMPDIR = $previousTemp
+    }
+}
+
+function Invoke-AegisTestSmoke {
+    param([System.Diagnostics.Process]$Gateway, [int]$Port, [string]$Python, [string]$SmokeScript)
+    $rounds = @(
+        @("--check-connection-timeout", "--load-requests", "10", "--load-workers", "4"),
+        @("--expect-process-list", "--load-requests", "50", "--load-workers", "16")
+    )
+    foreach ($round in $rounds) {
+        Assert-GatewayTestListener $Gateway $Port
+        Invoke-AegisTestClient {
+            & $Python -E -s -B $SmokeScript --expected-system-status 200 @round
+            if ($LASTEXITCODE -ne 0) { throw "Live Windows gateway smoke test failed." }
+        }
+    }
+}
+
+function Assert-AegisSoakResult {
+    param([int]$ExitCode, [long]$ErrorBytes, [string]$Summary, [int]$ExpectedRequests)
+    $completed = [regex]::Matches($Summary, '(?m)^requests_completed=([0-9]+)\r?$')
+    $failed = [regex]::Matches($Summary, '(?m)^requests_failed=([0-9]+)\r?$')
+    if ($ExitCode -ne 0 -or $ErrorBytes -ne 0 -or $ExpectedRequests -le 0 -or
+        $completed.Count -ne 1 -or $completed[0].Groups[1].Value -ne [string]$ExpectedRequests -or
+        $failed.Count -ne 1 -or $failed[0].Groups[1].Value -ne '0') {
+        # Report only known markers and counts, never the raw logs or credentials.
+        $stage = 'client startup'
+        if ($Summary -cmatch '(?m)^soak_stage=requests\r?$') { $stage = 'requests' }
+        elseif ($Summary -cmatch '(?m)^soak_stage=agents\r?$') { $stage = 'agent setup' }
+        throw "Soak failed to confirm all $ExpectedRequests requests without errors. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
+    }
+}
+
+function New-AegisResourceSample {
+    param(
+        [System.Diagnostics.Stopwatch]$Watch,
+        $BrokerStat,
+        $GatewayStat,
+        [double]$BrokerCpuSeconds,
+        [double]$GatewayCpuSeconds
+    )
+    return [pscustomobject]@{
+        Timestamp = (Get-Date).ToString("o")
+        ElapsedSeconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+        BrokerCpuSeconds = [math]::Round($brokerCpuSeconds, 3)
+        GatewayCpuSeconds = [math]::Round($gatewayCpuSeconds, 3)
+        BrokerWorkingSetMB = [math]::Round($brokerStat.WorkingSet64 / 1MB, 2)
+        GatewayWorkingSetMB = [math]::Round($gatewayStat.WorkingSet64 / 1MB, 2)
+        BrokerPrivateMB = [math]::Round($brokerStat.PrivateMemorySize64 / 1MB, 2)
+        GatewayPrivateMB = [math]::Round($gatewayStat.PrivateMemorySize64 / 1MB, 2)
+        BrokerThreads = $brokerStat.Threads.Count
+        GatewayThreads = $gatewayStat.Threads.Count
+    }
+}
+
+function Show-AegisTestResources {
+    param([object[]]$Samples, [string]$CsvPath)
+    if ($Samples.Count -eq 0) { throw "No gateway resource samples captured." }
+    $cpuDelta = ($Samples[-1].BrokerCpuSeconds - $Samples[0].BrokerCpuSeconds) +
+        ($Samples[-1].GatewayCpuSeconds - $Samples[0].GatewayCpuSeconds)
+    Write-Host ("resource_samples={0}" -f $Samples.Count)
+    Write-Host ("broker_peak_working_set_mb={0}" -f (($Samples.BrokerWorkingSetMB | Measure-Object -Maximum).Maximum))
+    Write-Host ("gateway_peak_working_set_mb={0}" -f (($Samples.GatewayWorkingSetMB | Measure-Object -Maximum).Maximum))
+    Write-Host ("combined_cpu_seconds={0:N2}" -f $cpuDelta)
+    Write-Host ("resource_csv={0}" -f $CsvPath)
+}

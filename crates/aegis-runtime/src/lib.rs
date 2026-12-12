@@ -58,6 +58,10 @@ impl MutationConfig {
     }
 }
 
+/// Shared by the normal control plane and the local approval CLI. Only the
+/// explicitly constructed development coordinator has a mutation runtime.
+pub const DEFAULT_MUTATION_CONFIG: MutationConfig = MutationConfig::disabled();
+
 const DEFAULT_MUTATION_DEADLINE_MS: u128 = 30_000;
 
 pub struct MutationRuntime {
@@ -181,7 +185,7 @@ pub struct ControlPlane<P, A = AuditJournal> {
 
 impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
     pub fn new(policy: PolicyEngine, audit: A, platform: P) -> Self {
-        Self::with_mutation_config(policy, audit, platform, MutationConfig::disabled())
+        Self::with_mutation_config(policy, audit, platform, DEFAULT_MUTATION_CONFIG)
     }
 
     pub fn with_mutation_config(

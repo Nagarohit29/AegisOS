@@ -1,0 +1,76 @@
+# Offline checks only. No installed broker, network listener or service control.
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "gateway_test_support.ps1")
+
+# Python normally prefers TMPDIR, while Windows may expand a short TMP path.
+# Exercise the actual child and ensure even an exception restores the parent.
+$savedTemp = $env:TMPDIR
+try {
+    $expectedParent = [IO.Path]::GetTempPath().TrimEnd('\')
+    $env:TMPDIR = $PSScriptRoot
+    $clientParent = Invoke-AegisTestClient {
+        & python.exe -E -s -B -c 'import tempfile; print(tempfile.gettempdir())'
+        if ($LASTEXITCODE -ne 0) { throw "Python temp directory check failed." }
+    }
+    if ($clientParent -ne $expectedParent -or $env:TMPDIR -cne $PSScriptRoot) {
+        throw "Unexpected client or parent temporary directory."
+    }
+    $env:TMPDIR = $null
+    try { Invoke-AegisTestClient { throw "launch failure" } }
+    catch { if ($_.Exception.Message -cne "launch failure") { throw } }
+    if ($null -ne $env:TMPDIR) { throw "Client failed to restore an unset TMPDIR." }
+}
+finally {
+    $env:TMPDIR = $savedTemp
+}
+
+$valid = "requests_completed=1350`r`nrequests_failed=0`r`n"
+Assert-AegisSoakResult 0 0 $valid 1350
+Assert-AegisSoakResult 0 0 "requests_completed=400`nrequests_failed=0" 400
+$cases = @(
+    @(1, 0, $valid, 1350),
+    @(0, 1, $valid, 1350),
+    @(0, 0, $valid, 135),
+    @(0, 0, "requests_completed=1350", 1350),
+    @(0, 0, "requests_completed=1350`nrequests_failed=1", 1350),
+    @(0, 0, ($valid + "requests_failed=1`n"), 1350)
+)
+foreach ($case in $cases) {
+    try { Assert-AegisSoakResult @case }
+    catch {
+        if ($_.Exception.Message -notlike 'Soak failed to confirm*') { throw }
+        continue
+    }
+    throw "Invalid soak summary accepted."
+}
+
+foreach ($stage in @('client startup', 'agent setup', 'requests')) {
+    $summary = "private-log-text`n"
+    if ($stage -ne 'client startup') { $summary += "soak_stage=agents`r`n" }
+    if ($stage -eq 'requests') { $summary += "soak_stage=requests`n" }
+    try { Assert-AegisSoakResult 1 42 $summary 1350 }
+    catch {
+        if ($_.Exception.Message -notlike "*Stage=$stage, exit=1, stderr bytes=42." -or
+            $_.Exception.Message -like '*private-log-text*') { throw }
+        continue
+    }
+    throw "Incomplete soak accepted."
+}
+
+# Read the duration validator without invoking the installed-service runner.
+$runner = Get-Command (Join-Path $PSScriptRoot 'soak_installed_broker.ps1')
+$validator = @($runner.Parameters['DurationSeconds'].Attributes |
+    Where-Object { $_ -is [System.Management.Automation.ValidateScriptAttribute] })
+if ($validator.Count -ne 1) { throw "Missing soak duration validator." }
+$accepted = @(60, 61, 119, 180, 600 | Where-Object $validator[0].ScriptBlock)
+if (($accepted -join ',') -ne '60,180,600') { throw "Unexpected soak duration validation." }
+$broker = [pscustomobject]@{ WorkingSet64 = 8MB; PrivateMemorySize64 = 3MB; Threads = @(1, 2) }
+$gateway = [pscustomobject]@{ WorkingSet64 = 9MB; PrivateMemorySize64 = 6MB; Threads = @(1) }
+$sample = New-AegisResourceSample ([Diagnostics.Stopwatch]::new()) $broker $gateway 1.25 3.75
+if ($sample.BrokerWorkingSetMB -ne 8 -or $sample.GatewayWorkingSetMB -ne 9 -or
+    $sample.BrokerPrivateMB -ne 3 -or $sample.GatewayPrivateMB -ne 6 -or
+    $sample.BrokerThreads -ne 2 -or $sample.GatewayThreads -ne 1 -or
+    $sample.BrokerCpuSeconds -ne 1.25 -or $sample.GatewayCpuSeconds -ne 3.75) {
+    throw "Incorrect soak resource accounting."
+}
+Write-Host "Gateway runner checks passed."

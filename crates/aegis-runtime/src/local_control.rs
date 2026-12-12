@@ -22,6 +22,10 @@ const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(windows)]
 const ACK_BYTE: u8 = 0xA6;
 
+// Only the single-instance control pipe test starts this server.
+#[cfg(all(windows, test))]
+static CONTROL_BYTES_READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
     InvalidLength,
@@ -151,6 +155,9 @@ pub fn start(
     }
 }
 
+/// Activate through the fixed local control pipe. This build only trusts a
+/// server hosted in the caller's own process. A separate gateway needs an
+/// independently authenticated identity before it can receive credentials.
 pub fn activate(
     pipe_name: &str,
     approval_id: &str,
@@ -159,6 +166,7 @@ pub fn activate(
 ) -> io::Result<ActivationReceipt> {
     #[cfg(windows)]
     {
+        let mut pipe = connect_pipe(pipe_name)?;
         let mut request = ActivateRequest {
             version: CONTROL_PROTOCOL_VERSION,
             approval_id: approval_id.to_owned(),
@@ -170,7 +178,6 @@ pub fn activate(
         let frame = Zeroizing::new(encode_frame(&request_bytes).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "control request too large")
         })?);
-        let mut pipe = connect_pipe(pipe_name)?;
         pipe.write_all(&frame)?;
         pipe.flush()?;
 
@@ -315,6 +322,15 @@ fn serve_windows_pipe(
     };
 
     let sddl = format!("D:P(A;;GA;;;{gateway_sid})");
+    let pipe_name = DEFAULT_CONTROL_PIPE_NAME;
+    #[cfg(test)]
+    let (pipe_name, sddl) = match tests::CONTAINER_PIPE.get() {
+        Some((name, sid)) => {
+            let access = aegis_audit::pipe::LOCAL_CLIENT_ACCESS;
+            (name.as_str(), format!("{sddl}(A;;0x{access:08x};;;{sid})"))
+        }
+        None => (pipe_name, sddl),
+    };
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut descriptor = null_mut();
     let converted = unsafe {
@@ -333,10 +349,7 @@ fn serve_windows_pipe(
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let name: Vec<u16> = DEFAULT_CONTROL_PIPE_NAME
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
 
     let result = (|| {
         while !stop.load(Ordering::SeqCst) {
@@ -453,15 +466,56 @@ fn handle_client(
 }
 
 #[cfg(windows)]
+fn verify_control_server(pipe: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    // Query the connected handle that will carry the request. Neither the
+    // pipe name nor a matching user SID identifies a trusted gateway process.
+    let mut server_pid = 0;
+    // SAFETY: the borrowed file keeps the handle open and server_pid is writable.
+    let ok = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) };
+    if ok == 0 || server_pid == 0 || server_pid != std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unverified control pipe server",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    if name != DEFAULT_CONTROL_PIPE_NAME {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected control pipe name",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION);
+    let endpoint = DEFAULT_CONTROL_PIPE_NAME;
+    #[cfg(test)]
+    let endpoint = match tests::CONTAINER_PIPE.get() {
+        Some((path, _)) => {
+            options.access_mode(aegis_audit::pipe::LOCAL_CLIENT_ACCESS);
+            path.as_str()
+        }
+        None => endpoint,
+    };
     let deadline = std::time::Instant::now() + IO_DEADLINE;
     loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(name)
-        {
-            Ok(file) => return Ok(file),
+        match options.open(endpoint) {
+            Ok(file) => {
+                verify_control_server(&file)?;
+                return Ok(file);
+            }
             Err(error)
                 if matches!(error.raw_os_error(), Some(2 | 231))
                     && std::time::Instant::now() < deadline =>
@@ -554,6 +608,8 @@ fn pipe_read_exact(
             if read == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             } else {
+                #[cfg(test)]
+                CONTROL_BYTES_READ.fetch_add(read as usize, Ordering::SeqCst);
                 offset += read as usize;
             }
             continue;
@@ -658,6 +714,12 @@ fn token_to_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<Str
 mod tests {
     use super::*;
 
+    // Only the isolated test executable can use this endpoint. Both sides
+    // derive their package SID from their own token, never from the caller.
+    #[cfg(windows)]
+    pub(super) static CONTAINER_PIPE: std::sync::OnceLock<(String, String)> =
+        std::sync::OnceLock::new();
+
     #[test]
     fn local_peer_identity_rejects_missing_or_mismatched_sid() {
         assert!(validate_local_peer_identity("S-1-5-21-100", None).is_err());
@@ -698,20 +760,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn control_client_rejects_nondefault_paths_before_opening_them() {
+        for name in ["", "file.txt", r"\\.\pipe\AegisOS.Control.v1.extra"] {
+            let error = connect_pipe(name).expect_err("unexpected endpoint was accepted");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "unexpected control pipe name");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_client_rejects_unavailable_server_identity() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let error = verify_control_server(&file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "unverified control pipe server");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn local_control_pipe_accepts_same_user_and_keeps_session_secret_out_of_disk() {
         use crate::approval_store::{ApprovalBinding, ApprovalScope, ApprovalStore};
         use std::fs;
         use std::sync::Arc;
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "aegisos-local-control-{nonce}-{}",
-            std::process::id()
-        ));
         let sid = current_process_sid().unwrap();
         let binding = ApprovalBinding {
             agent_id: "agent-1".into(),
@@ -730,6 +803,37 @@ mod tests {
             scope: ApprovalScope::ApprovedRoots,
             protected_os: false,
         };
+        // The child has the same executable, user and session, but must
+        // reject the parent's server before sending an activation request.
+        const CHILD: &str = "AEGISOS_TEST_CONTROL_CLIENT";
+        const VERIFIED: &str = "foreign server rejected";
+        let parent =
+            std::env::var_os(CHILD).map(|pid| pid.to_str().unwrap().parse::<u32>().unwrap());
+        if let Some(package) = aegis_audit::pipe::current_app_container_sid().unwrap() {
+            let pid = parent.unwrap_or_else(std::process::id);
+            let name = format!(r"\\.\pipe\LOCAL\AegisOS.Control.Test.{pid}");
+            assert!(CONTAINER_PIPE.set((name, package)).is_ok());
+        }
+        if parent.is_some() {
+            let result = activate(DEFAULT_CONTROL_PIPE_NAME, "test-id", "test-secret", binding);
+            let Err(error) = result else {
+                panic!("unexpected cross-process activation");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "unverified control pipe server");
+            println!("{VERIFIED}");
+            return;
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "aegisos-local-control-{nonce}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
         let issued = {
             let mut approvals = ApprovalStore::load(&directory).unwrap();
             approvals
@@ -738,16 +842,29 @@ mod tests {
         };
         let sessions = Arc::new(MutationSessionStore::new(&directory, &sid).unwrap());
         let server = start(Arc::clone(&sessions), sid).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_control::tests::local_control_pipe_accepts_same_user_and_keeps_session_secret_out_of_disk",
+                "--nocapture",
+            ])
+            .env(CHILD, std::process::id().to_string())
+            .output()
+            .unwrap();
+        // There is only one pipe instance. Once the next connection opens,
+        // the server has finished reading the child's connection.
+        let next = connect_pipe(DEFAULT_CONTROL_PIPE_NAME).unwrap();
+        let child_bytes = CONTROL_BYTES_READ.load(Ordering::SeqCst);
+        drop(next);
         let wrong = activate(
             DEFAULT_CONTROL_PIPE_NAME,
             &issued.id,
             "wrong",
             binding.clone(),
         );
-        assert_eq!(
-            wrong.unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
+        let error = wrong.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "approval_secret_invalid");
         let receipt = activate(
             DEFAULT_CONTROL_PIPE_NAME,
             &issued.id,
@@ -759,5 +876,14 @@ mod tests {
         assert_eq!(sessions.active_session_count(), 1);
         drop(server);
         fs::remove_dir_all(directory).unwrap();
+        assert_eq!(
+            child_bytes, 0,
+            "the server received data before verification"
+        );
+        assert!(CONTROL_BYTES_READ.load(Ordering::SeqCst) > 0);
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains(VERIFIED),
+            "same-user child did not verify rejection of a foreign server"
+        );
     }
 }

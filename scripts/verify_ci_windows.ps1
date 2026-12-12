@@ -25,6 +25,8 @@ foreach ($scriptPath in $scriptPaths) {
     }
 }
 
+& (Join-Path $PSScriptRoot "test_gateway_runners.ps1")
+
 $mutationInstaller = Get-Content -Raw (Join-Path $repoRoot "scripts\install_mutation_broker.ps1")
 if ($mutationInstaller -match '& \$scExe config') {
     throw "Mutation broker installation must not reconfigure the service through sc.exe config."
@@ -45,6 +47,10 @@ if ($python) {
     & $python.Source -m py_compile @pythonScripts
     if ($LASTEXITCODE -ne 0) {
         throw "Python syntax validation failed with exit code $LASTEXITCODE"
+    }
+    & $python.Source -E -s -B (Join-Path $repoRoot "scripts\test_gateway_clients.py")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Gateway client regression tests failed with exit code $LASTEXITCODE"
     }
 }
 else {
