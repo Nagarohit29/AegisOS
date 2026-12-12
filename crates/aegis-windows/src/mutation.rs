@@ -361,24 +361,7 @@ pub fn rename_handle_pinned(
     validate_path(source_path)?;
     validate_path(destination_parent)?;
 
-    let destination_name_text = destination_name
-        .to_str()
-        .ok_or_else(|| error("invalid_destination_name"))?;
-    if destination_name_text.is_empty()
-        || destination_name_text == "."
-        || destination_name_text == ".."
-        || destination_name_text
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
-    {
-        return Err(error("invalid_destination_name"));
-    }
-    let destination_name_wide = destination_name.encode_wide().collect::<Vec<_>>();
-    if destination_name_wide.is_empty()
-        || destination_name_wide.len() > (u32::MAX as usize / size_of::<u16>())
-    {
-        return Err(error("invalid_destination_name"));
-    }
+    validate_destination_name(destination_name)?;
 
     let source_handle = open_handle_with_access(
         source_path,
@@ -419,44 +402,7 @@ pub fn rename_handle_pinned(
         .as_os_str()
         .encode_wide()
         .collect::<Vec<_>>();
-    let destination_handle_guard = if let Some(expected_destination) = expected_destination {
-        let destination_handle = open_handle_with_access(
-            &destination_path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        )
-        .map_err(|open_error| {
-            if open_error.win32_code == ERROR_FILE_NOT_FOUND
-                || open_error.win32_code == ERROR_PATH_NOT_FOUND
-            {
-                error("destination_missing")
-            } else {
-                open_error
-            }
-        })?;
-        let destination_observation = observe_handle(&destination_handle)?;
-        if destination_observation.identity.is_directory
-            || destination_observation.identity.is_reparse
-        {
-            return Err(error("regular_file_required"));
-        }
-        if &destination_observation.identity != expected_destination {
-            return Err(error("identity_changed"));
-        }
-        if destination_observation.identity.readonly {
-            return Err(error("readonly_denied"));
-        }
-        Some(destination_handle)
-    } else {
-        if replace {
-            return Err(error("destination_missing"));
-        }
-        if observe_path(&destination_path)?.is_some() {
-            return Err(error("destination_conflict"));
-        }
-        None
-    };
-    drop(destination_handle_guard);
+    validate_rename_destination(&destination_path, expected_destination, replace)?;
 
     let file_name_size = rename_name_wide
         .len()
@@ -494,6 +440,75 @@ pub fn rename_handle_pinned(
                 code: "handle_relative_rename_failed",
                 win32_code,
             });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_destination_name(destination_name: &OsStr) -> Result<(), WindowsMutationError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let destination_name_text = destination_name
+        .to_str()
+        .ok_or_else(|| error("invalid_destination_name"))?;
+    if destination_name_text.is_empty()
+        || destination_name_text == "."
+        || destination_name_text == ".."
+        || destination_name_text
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
+    {
+        return Err(error("invalid_destination_name"));
+    }
+    let units = destination_name.encode_wide().count();
+    if units == 0 || units > (u32::MAX as usize / size_of::<u16>()) {
+        return Err(error("invalid_destination_name"));
+    }
+
+    Ok(())
+}
+
+// Release the inspection handle before SetFileInformationByHandle. The caller
+// keeps the source and parent handles open throughout the rename.
+fn validate_rename_destination(
+    destination_path: &Path,
+    expected_destination: Option<&MutationPathIdentity>,
+    replace: bool,
+) -> Result<(), WindowsMutationError> {
+    if let Some(expected_destination) = expected_destination {
+        let destination_handle = open_handle_with_access(
+            destination_path,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )
+        .map_err(|open_error| {
+            if open_error.win32_code == ERROR_FILE_NOT_FOUND
+                || open_error.win32_code == ERROR_PATH_NOT_FOUND
+            {
+                error("destination_missing")
+            } else {
+                open_error
+            }
+        })?;
+        let destination_observation = observe_handle(&destination_handle)?;
+        if destination_observation.identity.is_directory
+            || destination_observation.identity.is_reparse
+        {
+            return Err(error("regular_file_required"));
+        }
+        if &destination_observation.identity != expected_destination {
+            return Err(error("identity_changed"));
+        }
+        if destination_observation.identity.readonly {
+            return Err(error("readonly_denied"));
+        }
+    } else {
+        if replace {
+            return Err(error("destination_missing"));
+        }
+        if observe_path(destination_path)?.is_some() {
+            return Err(error("destination_conflict"));
         }
     }
 
@@ -685,6 +700,15 @@ mod tests {
             staged_artifact_path: Some(staged.to_owned()),
             quarantine_path: None,
         }
+    }
+
+    #[test]
+    fn rename_destination_requires_one_valid_component() {
+        for name in ["", ".", "..", "a/b", "a\\b", "file:stream", "a\nb"] {
+            let err = validate_destination_name(OsStr::new(name)).unwrap_err();
+            assert_eq!(err.code, "invalid_destination_name");
+        }
+        validate_destination_name(OsStr::new("report 01.txt")).unwrap();
     }
 
     #[test]
