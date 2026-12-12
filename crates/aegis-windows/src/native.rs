@@ -425,7 +425,7 @@ pub fn filesystem_preview(
     let source_resolved = source.map(resolve_preview_path).transpose()?;
     let destination_resolved = destination.map(resolve_preview_path).transpose()?;
     let source_path = source_resolved.as_ref().and_then(Option::as_ref);
-    let destination_path = destination_resolved.as_ref().and_then(|item| item.as_ref());
+    let destination_path = destination_resolved.as_ref().and_then(Option::as_ref);
     let source_in_scope = source.is_none()
         || source_path.is_some_and(|item| {
             root_paths
