@@ -268,7 +268,7 @@ impl StageStore {
         {
             let entry = entry.map_err(|_| StageError::Storage)?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             let artifact_id = path
