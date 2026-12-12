@@ -115,7 +115,7 @@ impl WindowsMutationAdapter {
                 }
                 let leaf = path
                     .file_name()
-                    .and_then(|value| value.to_str())
+                    .and_then(OsStr::to_str)
                     .ok_or_else(|| error("invalid_path"))?;
                 (
                     format!("{}\\{}", parent_observation.final_path, leaf),
