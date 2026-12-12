@@ -49,6 +49,28 @@ pub enum FilesystemMutationAction {
     Delete,
 }
 
+impl FilesystemMutationAction {
+    /// A mutation has the same path requirements as its preview.
+    pub const fn preview_action(self) -> FilesystemPreviewAction {
+        match self {
+            Self::Create => FilesystemPreviewAction::Create,
+            Self::Replace => FilesystemPreviewAction::Replace,
+            Self::Move => FilesystemPreviewAction::Move,
+            Self::Delete => FilesystemPreviewAction::Delete,
+        }
+    }
+}
+
+impl FilesystemPreviewAction {
+    pub const fn requires_source(self) -> bool {
+        !matches!(self, Self::Create)
+    }
+
+    pub const fn requires_destination(self) -> bool {
+        !matches!(self, Self::Delete)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationPathIdentity {
     pub volume_serial: u32,
@@ -237,42 +259,7 @@ impl PolicyEngine {
                 if agent.filesystem_roots.is_empty() {
                     return PolicyDecision::Deny("no_filesystem_roots_granted".into());
                 }
-                let source = request.target.as_deref();
-                let destination = request.destination.as_deref();
-                let source_required = matches!(
-                    action,
-                    FilesystemPreviewAction::Replace
-                        | FilesystemPreviewAction::Move
-                        | FilesystemPreviewAction::Delete
-                );
-                let destination_required = matches!(
-                    action,
-                    FilesystemPreviewAction::Create
-                        | FilesystemPreviewAction::Replace
-                        | FilesystemPreviewAction::Move
-                );
-                if source_required && source.is_none() {
-                    return PolicyDecision::Deny("preview_source_required".into());
-                }
-                if !source_required && source.is_some() {
-                    return PolicyDecision::Deny("preview_source_unexpected".into());
-                }
-                if destination_required && destination.is_none() {
-                    return PolicyDecision::Deny("preview_destination_required".into());
-                }
-                if !destination_required && destination.is_some() {
-                    return PolicyDecision::Deny("preview_destination_unexpected".into());
-                }
-                if let Some(source) = source {
-                    if !path_is_within_roots_or_parent(source, &agent.filesystem_roots) {
-                        return PolicyDecision::Deny("target_outside_approved_roots".into());
-                    }
-                }
-                if let Some(destination) = destination {
-                    if !path_is_within_roots_or_parent(destination, &agent.filesystem_roots) {
-                        return PolicyDecision::Deny("target_outside_approved_roots".into());
-                    }
-                }
+                return evaluate_paths(request, &agent.filesystem_roots, action, "preview");
             }
             Capability::FileMutation => {
                 let Some(action) = request.mutation_action else {
@@ -281,45 +268,50 @@ impl PolicyEngine {
                 if request.preview_action.is_some() || agent.filesystem_roots.is_empty() {
                     return PolicyDecision::Deny("unexpected_target".into());
                 }
-                let source = request.target.as_deref();
-                let destination = request.destination.as_deref();
-                let source_required = matches!(
-                    action,
-                    FilesystemMutationAction::Replace
-                        | FilesystemMutationAction::Move
-                        | FilesystemMutationAction::Delete
+                return evaluate_paths(
+                    request,
+                    &agent.filesystem_roots,
+                    action.preview_action(),
+                    "mutation",
                 );
-                let destination_required = matches!(
-                    action,
-                    FilesystemMutationAction::Create
-                        | FilesystemMutationAction::Replace
-                        | FilesystemMutationAction::Move
-                );
-                if source_required && source.is_none() {
-                    return PolicyDecision::Deny("mutation_source_required".into());
-                }
-                if !source_required && source.is_some() {
-                    return PolicyDecision::Deny("mutation_source_unexpected".into());
-                }
-                if destination_required && destination.is_none() {
-                    return PolicyDecision::Deny("mutation_destination_required".into());
-                }
-                if !destination_required && destination.is_some() {
-                    return PolicyDecision::Deny("mutation_destination_unexpected".into());
-                }
-                if let Some(source) = source {
-                    if !path_is_within_roots_or_parent(source, &agent.filesystem_roots) {
-                        return PolicyDecision::Deny("target_outside_approved_roots".into());
-                    }
-                }
-                if let Some(destination) = destination {
-                    if !path_is_within_roots_or_parent(destination, &agent.filesystem_roots) {
-                        return PolicyDecision::Deny("target_outside_approved_roots".into());
-                    }
-                }
             }
         }
         PolicyDecision::Allow
+    }
+}
+
+fn evaluate_paths(
+    request: &OperationRequest,
+    roots: &[PathBuf],
+    action: FilesystemPreviewAction,
+    operation: &str,
+) -> PolicyDecision {
+    let source = request.target.as_deref();
+    let destination = request.destination.as_deref();
+    if action.requires_source() != source.is_some() {
+        let reason = if source.is_some() {
+            "unexpected"
+        } else {
+            "required"
+        };
+        return PolicyDecision::Deny(format!("{operation}_source_{reason}"));
+    }
+    if action.requires_destination() != destination.is_some() {
+        let reason = if destination.is_some() {
+            "unexpected"
+        } else {
+            "required"
+        };
+        return PolicyDecision::Deny(format!("{operation}_destination_{reason}"));
+    }
+    if [source, destination]
+        .into_iter()
+        .flatten()
+        .all(|path| path_is_within_roots_or_parent(path, roots))
+    {
+        PolicyDecision::Allow
+    } else {
+        PolicyDecision::Deny("target_outside_approved_roots".into())
     }
 }
 
@@ -857,6 +849,41 @@ mod tests {
             PolicyDecision::Deny("agent_not_registered".into())
         );
     }
+    #[test]
+    fn preview_and_mutation_reject_the_same_path_shapes_with_distinct_reasons() {
+        use FilesystemMutationAction::{Create, Delete, Move, Replace};
+        let root = temp_dir("path-shape");
+        fs::create_dir_all(&root).unwrap();
+        let mut engine = PolicyEngine::new();
+        let caps = [Capability::FileMutation, Capability::FilePreviewRead];
+        engine
+            .register_agent("agent-test".into(), policy(&caps, vec![root.clone()]))
+            .unwrap();
+        for (action, source, destination, reason) in [
+            (Create, true, true, "source_unexpected"),
+            (Replace, false, false, "source_required"),
+            (Move, true, false, "destination_required"),
+            (Delete, true, true, "destination_unexpected"),
+        ] {
+            let mut req = request(Capability::FileMutation);
+            req.mutation_action = Some(action);
+            req.target = source.then(|| root.join("source"));
+            req.destination = destination.then(|| root.join("destination"));
+            assert_eq!(
+                engine.evaluate(&req),
+                PolicyDecision::Deny(format!("mutation_{reason}"))
+            );
+            req.capability = Capability::FilePreviewRead;
+            req.mutation_action = None;
+            req.preview_action = Some(action.preview_action());
+            assert_eq!(
+                engine.evaluate(&req),
+                PolicyDecision::Deny(format!("preview_{reason}"))
+            );
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn file_mutation_is_destructive_and_policy_shape_is_valid() {
         let base = temp_dir("mutation-policy");
