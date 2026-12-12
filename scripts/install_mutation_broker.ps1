@@ -10,7 +10,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $sourceExe = Join-Path $repoRoot "target\release\aegis-mutation-broker.exe"
 $programDir = Join-Path $env:ProgramFiles "AegisOS\MutationBroker"
 $installedExe = Join-Path $programDir "aegis-mutation-broker.exe"
-$dataRoot = Join-Path $env:ProgramData "AegisOS\MutationBroker"
+$dataParent = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "AegisOS"
+$dataRoot = Join-Path $dataParent "MutationBroker"
 $dataDir = Join-Path $dataRoot "State"
 
 . (Join-Path $PSScriptRoot "broker_install_support.ps1")
@@ -19,13 +20,14 @@ $ClientSid = Initialize-BrokerInstallation -SourceExe $sourceExe -ServiceName $s
 $scm = Open-BrokerServiceManager
 $service = [IntPtr]::Zero
 $programDirCreated = $false
-$dataRootCreated = -not (Test-Path -LiteralPath $dataRoot)
-$dataDirCreated = $false
+$dataRootCreated = $false
 try {
-    New-Item -ItemType Directory -Force -Path $programDir | Out-Null
+    New-BrokerDataDirectory -Path $dataParent -SharedParent
+    New-BrokerDataDirectory -Path $dataRoot
+    $dataRootCreated = $true
+    New-BrokerDataDirectory -Path $dataDir
+    New-Item -ItemType Directory -Path $programDir | Out-Null
     $programDirCreated = $true
-    if (-not (Test-Path -LiteralPath $dataDir)) { $dataDirCreated = $true }
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Copy-Item -LiteralPath $sourceExe -Destination $installedExe -Force
 
     # There is intentionally no --enable-mutation switch. Registration alone
@@ -79,7 +81,6 @@ try {
 catch {
     if ($service -ne [IntPtr]::Zero) { [void][AegisBrokerServiceNative]::DeleteService($service) }
     if ($programDirCreated -and (Test-Path -LiteralPath $programDir)) { Remove-Item -LiteralPath $programDir -Recurse -Force -ErrorAction SilentlyContinue }
-    if ($dataDirCreated -and (Test-Path -LiteralPath $dataDir)) { Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue }
     if ($dataRootCreated -and (Test-Path -LiteralPath $dataRoot)) { Remove-Item -LiteralPath $dataRoot -Recurse -Force -ErrorAction SilentlyContinue }
     throw
 }

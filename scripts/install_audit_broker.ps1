@@ -10,7 +10,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $sourceExe = Join-Path $repoRoot "target\release\aegis-audit-broker.exe"
 $programDir = Join-Path $env:ProgramFiles "AegisOS\AuditBroker"
 $installedExe = Join-Path $programDir "aegis-audit-broker.exe"
-$dataRoot = Join-Path $env:ProgramData "AegisOS\AuditBroker"
+$dataParent = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "AegisOS"
+$dataRoot = Join-Path $dataParent "AuditBroker"
 $dataDir = Join-Path $dataRoot "Audit"
 
 . (Join-Path $PSScriptRoot "broker_install_support.ps1")
@@ -19,11 +20,14 @@ $ClientSid = Initialize-BrokerInstallation -SourceExe $sourceExe -ServiceName $s
 $scm = Open-BrokerServiceManager
 $service = [IntPtr]::Zero
 $programDirCreated = $false
-$dataRootCreated = -not (Test-Path -LiteralPath $dataRoot)
+$dataRootCreated = $false
 try {
-    New-Item -ItemType Directory -Force -Path $programDir | Out-Null
+    New-BrokerDataDirectory -Path $dataParent -SharedParent
+    New-BrokerDataDirectory -Path $dataRoot
+    $dataRootCreated = $true
+    New-BrokerDataDirectory -Path $dataDir
+    New-Item -ItemType Directory -Path $programDir | Out-Null
     $programDirCreated = $true
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Copy-Item -LiteralPath $sourceExe -Destination $installedExe -Force
 
     $binaryPath = '"{0}" --service --data-dir "{1}" --client-sid {2}' -f $installedExe, $dataDir, $ClientSid

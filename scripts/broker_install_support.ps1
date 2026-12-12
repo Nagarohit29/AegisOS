@@ -53,11 +53,36 @@ function Initialize-BrokerInstallation {
     return $ClientSid
 }
 
-function Open-BrokerServiceManager {
+function Initialize-BrokerNativeApi {
     $scmType = @'
 using System;
 using System.Runtime.InteropServices;
 public static class AegisBrokerServiceNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        public int InheritHandle;
+    }
+    [DllImport("kernel32.dll", EntryPoint="CreateDirectoryW", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    private static extern bool CreateDirectory(string path, ref SecurityAttributes attributes);
+
+    // Apply the owner and protected DACL at creation. Never change the security
+    // descriptor of an object another process created first.
+    public static int CreateProtectedDirectory(string path, byte[] descriptor) {
+        var pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var attributes = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = pinned.AddrOfPinnedObject()
+            };
+            if (CreateDirectory(path, ref attributes)) return 0;
+            return Marshal.GetLastWin32Error();
+        }
+        finally {
+            pinned.Free();
+        }
+    }
     [DllImport("advapi32.dll", EntryPoint="OpenSCManagerW", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
     public static extern IntPtr OpenSCManager(IntPtr machine, IntPtr database, uint access);
     [DllImport("advapi32.dll", EntryPoint="CreateServiceW", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
@@ -83,6 +108,10 @@ public static class AegisBrokerServiceNative {
 }
 '@
     Add-Type -TypeDefinition $scmType -ErrorAction Stop
+}
+
+function Open-BrokerServiceManager {
+    Initialize-BrokerNativeApi
     $scm = [AegisBrokerServiceNative]::OpenSCManager([IntPtr]::Zero, [IntPtr]::Zero, 0x0002)
     if ($scm -eq [IntPtr]::Zero) {
         throw "OpenSCManager failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
@@ -120,6 +149,56 @@ function Enable-BrokerServiceSid {
     if (-not [AegisBrokerServiceNative]::ChangeServiceConfig2($service, 5, [ref]$serviceSidInfo)) {
         throw "Could not enable the broker service SID: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
+}
+
+function Assert-BrokerDataParent {
+    param(
+        [Parameter(Mandatory=$true)][IO.FileAttributes]$Attributes,
+        [Parameter(Mandatory=$true)][Security.AccessControl.RawSecurityDescriptor]$Descriptor
+    )
+
+    if (-not ($Attributes -band [IO.FileAttributes]::Directory) -or
+        ($Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Broker data parent must be a regular directory."
+    }
+    $trustedOwners = @("S-1-5-18", "S-1-5-32-544")
+    if ($Descriptor.Owner.Value -notin $trustedOwners -or $null -eq $Descriptor.DiscretionaryAcl) {
+        throw "Broker data parent has an untrusted owner or missing DACL."
+    }
+
+    $readOnlyRights = [int][Security.AccessControl.FileSystemRights]"ReadAndExecute, Synchronize"
+    foreach ($ace in $Descriptor.DiscretionaryAcl) {
+        if ($ace.AceType -eq [Security.AccessControl.AceType]::AccessDenied) { continue }
+        if ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -or
+            ($ace.SecurityIdentifier.Value -notin $trustedOwners -and ($ace.AccessMask -band (-bnot $readOnlyRights)))) {
+            throw "Broker data parent permits untrusted changes or has unsupported permissions."
+        }
+    }
+}
+
+function New-BrokerDataDirectory {
+    param([Parameter(Mandatory=$true)][string]$Path, [switch]$SharedParent)
+
+    # Only the shared parent needs traversal by other service identities.
+    $sddl = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+    if ($SharedParent) { $sddl += "(A;;FX;;;SU)" }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    $buffer = [byte[]]::new($descriptor.BinaryLength)
+    $descriptor.GetBinaryForm($buffer, 0)
+    $result = [AegisBrokerServiceNative]::CreateProtectedDirectory($Path, $buffer)
+    if ($result -eq 0) { return }
+    if ($result -ne 183 -or -not $SharedParent) {
+        throw "Cannot create a fresh protected broker directory ($result). Inspect the path before reinstalling: $Path"
+    }
+
+    # ERROR_ALREADY_EXISTS is acceptable only for the shared AegisOS parent.
+    $attributes = [IO.File]::GetAttributes($Path)
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Broker data parent must not be a reparse point."
+    }
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $existing = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    Assert-BrokerDataParent -Attributes $attributes -Descriptor $existing
 }
 
 function Protect-BrokerFiles {

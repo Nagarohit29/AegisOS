@@ -47,4 +47,48 @@ foreach ($name in @("AegisAuditBroker", "AegisMutationBroker")) {
     $registration.StartName = "LocalSystem"
     Assert-InstallRejection { Assert-BrokerRegistration @params } "*virtual service identity*"
 }
+$directory = [IO.FileAttributes]::Directory
+$valid = [Security.AccessControl.RawSecurityDescriptor]::new("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;FX;;;SU)")
+Assert-BrokerDataParent -Attributes $directory -Descriptor $valid
+Assert-InstallRejection {
+    Assert-BrokerDataParent -Attributes ($directory -bor [IO.FileAttributes]::ReparsePoint) -Descriptor $valid
+} "*regular directory*"
+Assert-InstallRejection {
+    Assert-BrokerDataParent -Attributes ([IO.FileAttributes]::Normal) -Descriptor $valid
+} "*regular directory*"
+foreach ($sddl in @("O:BUD:P(A;;FA;;;BA)", "O:SY")) {
+    $invalid = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    Assert-InstallRejection { Assert-BrokerDataParent -Attributes $directory -Descriptor $invalid } "*untrusted owner*"
+}
+foreach ($rights in @("FA", "WD", "WO", "0x40", "0x4", "FW")) {
+    $invalid = [Security.AccessControl.RawSecurityDescriptor]::new("O:SYD:P(A;;FA;;;SY)(A;;$rights;;;BU)")
+    Assert-InstallRejection { Assert-BrokerDataParent -Attributes $directory -Descriptor $invalid } "*untrusted changes*"
+}
+
+# Exercise the native directory operation only in an elevated CI runner's
+# disposable workspace. Never open the service manager or a live broker.
+if ($env:GITHUB_ACTIONS -eq "true" -and $env:RUNNER_TEMP) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Initialize-BrokerNativeApi
+        $parent = Join-Path $env:RUNNER_TEMP ("aegis-parent-" + [guid]::NewGuid().ToString("N"))
+        $child = Join-Path $parent "TestBroker"
+        New-BrokerDataDirectory -Path $parent -SharedParent
+        try {
+            New-BrokerDataDirectory -Path $parent -SharedParent
+            New-BrokerDataDirectory -Path $child
+            try {
+                Assert-InstallRejection { New-BrokerDataDirectory -Path $child } "*fresh protected broker directory*"
+                $acl = Get-Acl -LiteralPath $child
+                if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne "S-1-5-32-544") {
+                    throw "Unexpected broker directory security."
+                }
+                Write-Output "Protected directory creation and existing path refusal passed."
+            }
+            finally { [IO.Directory]::Delete($child) }
+        }
+        finally { [IO.Directory]::Delete($parent) }
+    }
+}
 Write-Output "Broker installer validation passed."
