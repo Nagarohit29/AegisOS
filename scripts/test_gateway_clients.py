@@ -161,5 +161,106 @@ class GatewayClients(unittest.TestCase):
             response.read.assert_not_called()
 
 
+class SoakClient(unittest.TestCase):
+    def setUp(self):
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.clock = 0.0
+
+        def advance(seconds):
+            self.clock += seconds
+
+        self.enterContext(patch.object(soak, "time", SimpleNamespace(
+            monotonic=lambda: self.clock, sleep=advance,
+        )))
+        self.enterContext(patch("sys.argv", [
+            "soak", "--duration-seconds", "120", "--requests-per-agent-per-minute", "2",
+        ]))
+        agents = [(str(index), f"fixture-{index}") for index in range(10)]
+        self.agents = self.enterContext(patch.object(soak, "test_agents", return_value=agents))
+
+    def test_rate_and_unique_requests_across_minutes(self):
+        with patch.object(soak, "request", return_value=(200, {"status": "ok"})) as send:
+            soak.main()
+        self.agents.assert_called_once_with(10)
+        self.assertEqual(self.clock, 117)
+        self.assertEqual(send.call_count, 40)
+        ids = set()
+        for call in send.call_args_list:
+            body, headers = call.args
+            payload = json.loads(body)
+            self.assertEqual(payload["operation"], "system_info")
+            request_id = payload["request_id"]
+            ids.add(request_id)
+            self.assertEqual(headers["Authorization"], "Bearer fixture-" + request_id.split("-")[2])
+        self.assertEqual(ids, {f"soak-{m}-{a}-{i}" for m in range(2) for a in range(10) for i in range(2)})
+        self.assertIn("requests_completed=40\nrequests_failed=0", self.output.getvalue())
+
+    def test_worker_errors_fail_run_without_disclosing_details(self):
+        with patch.object(soak, "request", side_effect=TimeoutError("private detail")):
+            with self.assertRaises(SystemExit) as failure:
+                soak.main()
+        self.assertEqual(failure.exception.code, 1)
+        summary = self.output.getvalue()
+        self.assertIn("requests_completed=0\nrequests_failed=40", summary)
+        self.assertEqual(summary.count("failure=TimeoutError"), 10)
+        self.assertNotIn("private detail", summary)
+        self.assertNotIn("fixture-", summary)
+
+    def test_invalid_limits_rejected_before_agent_creation(self):
+        for flag, value in (("--duration-seconds", "61"), ("--workers", "65"),
+                            ("--requests-per-agent-per-minute", "56")):
+            with self.subTest(flag=flag), patch("sys.argv", ["soak", flag, value]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                soak.main()
+            self.assertEqual(error.exception.code, 2)
+        self.agents.assert_not_called()
+
+    def test_failed_operation_is_not_counted_as_success(self):
+        with patch.object(soak, "request", return_value=(200, {"status": "failed"})):
+            with self.assertRaises(RuntimeError):
+                soak.send_request("dummy", "test")
+
+
+class SmokeClient(unittest.TestCase):
+    def test_process_list_bounds_and_denial(self):
+        data = {"processes": [None] * 4096, "truncated": True}
+        with patch.object(smoke, "request", return_value=(200, {"status": "ok", "data": data})):
+            smoke.check_process_list({}, True)
+            data["processes"].append(None)
+            with self.assertRaises(AssertionError):
+                smoke.check_process_list({}, True)
+            with self.assertRaises(AssertionError):
+                smoke.check_process_list({}, False)
+
+    def test_smoke_rechecks_access_after_revocation(self):
+        output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch("sys.argv", [
+            "smoke", "--expected-system-status", "200", "--load-requests", "2", "--check-connection-timeout",
+        ]))
+        self.enterContext(patch.object(smoke, "check_redirected_enrollment"))
+        self.enterContext(patch.object(smoke, "test_agents", return_value=[("agent-id", "fixture-token")]))
+        self.enterContext(patch.object(smoke, "release_cli", return_value="test-cli"))
+        revoke = self.enterContext(patch.object(smoke.subprocess, "run"))
+        revoke.return_value.stdout = "Agent revoked"
+        sessions = self.enterContext(patch.object(smoke, "check_session_refusal"))
+        self.enterContext(patch.object(smoke, "raw_connection_close_seconds", return_value=10))
+        self.enterContext(patch.object(smoke, "raw_http_status", side_effect=[
+            400, 400, 413, 200, 400, 400, 403, 415, 401, 403,
+        ]))
+        ok = (200, {"status": "ok", "data": {}})
+        denied = (403, {"error": {"code": "capability_not_granted"}})
+        with patch.object(smoke, "request", side_effect=[
+            ok, ok, (415, {}), denied, denied, denied, (401, {}), ok, ok, (401, {}),
+        ]) as send:
+            smoke.main()
+        self.assertEqual(revoke.call_args.args[0], ["test-cli", "agent", "revoke", "agent-id"])
+        self.assertEqual(send.call_count, 10)
+        self.assertNotIn("Authorization", send.call_args_list[6].args[1])
+        self.assertEqual(send.call_args.args[1], send.call_args_list[0].args[1])
+        self.assertEqual([call.args[1] for call in sessions.call_args_list], [401, 403, 401])
+        self.assertIn("2 concurrent-client requests", output.getvalue())
+        self.assertNotIn("fixture-token", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

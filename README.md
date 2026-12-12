@@ -130,6 +130,14 @@ For a three-minute sustained run with ten isolated test agents against the insta
 
 Native Windows verification is performed with Visual Studio 2022 and Windows SDK 10.0.26100.0. The suite includes HMAC/checkpoint tamper tests, append-intent crash recovery, bounded segment rotation, Windows DPAPI and named-pipe integration with 80 concurrent append requests, gateway HTTP framing/authentication checks, and Windows adapter tests. `scripts\\smoke_windows_stack.ps1` runs the broker and gateway together in isolated temporary directories, then runs the live API smoke test. The smoke script supports --expected-system-status 200 and --expect-process-list for a Windows agent enrolled with both read-only capabilities; its defaults retain the Linux/WSL unsupported-platform check.
 
+### Coverage
+
+On pull requests to `main` and pushes to `main`, the [Coverage workflow](.github/workflows/coverage.yml) runs the Windows Rust workspace tests and Python 3.13 unit tests under instrumentation. The job summary lists line coverage by file and language. The `windows-coverage` artifact contains the summary, both LCOV files and Python XML for 14 days.
+
+The check requires at least 80% of changed executable lines reported by the two tools to be hit, combined across Rust and Python. It compares the tested revision with the pull request base or the previous tip of `main`. Changes with no measured executable lines show `N/A`. These figures do not include the separate PowerShell smoke and soak runs, Linux tests, or manual service checks.
+
+Run the offline Python regressions from the repository root with `python -E -s -B -m unittest discover -s scripts -p "test_*.py"`.
+
 ## Documentation
 
 Project-specific planning and operational records live in the local-only `project-docs/` directory. It is intentionally excluded by this clone's local `.git/info/exclude` and must not be committed.

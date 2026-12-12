@@ -119,6 +119,14 @@ function Invoke-AegisTestSmoke {
     }
 }
 
+function Get-AegisSoakCount {
+    param($Records)
+    if ($Records.Count -eq 1 -and $Records[0].Groups[1].Value.Length -le 4) {
+        return $Records[0].Groups[1].Value
+    }
+    return 'unknown'
+}
+
 function Assert-AegisSoakResult {
     param([int]$ExitCode, [long]$ErrorBytes, [string]$Summary, [int]$ExpectedRequests)
     $completed = [regex]::Matches($Summary, '(?m)^requests_completed=([0-9]+)\r?$')
@@ -130,7 +138,13 @@ function Assert-AegisSoakResult {
         $stage = 'client startup'
         if ($Summary -cmatch '(?m)^soak_stage=requests\r?$') { $stage = 'requests' }
         elseif ($Summary -cmatch '(?m)^soak_stage=agents\r?$') { $stage = 'agent setup' }
-        throw "Soak failed to confirm all $ExpectedRequests requests without errors. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
+        $done = Get-AegisSoakCount $completed
+        $errors = Get-AegisSoakCount $failed
+        $category = 'unknown'
+        if ($Summary -cmatch '(?m)^failure=(TimeoutError|ConnectionResetError|ConnectionRefusedError|RemoteDisconnected|RuntimeError|JSONDecodeError|OSError)\r?$') {
+            $category = $Matches[1]
+        }
+        throw "Soak failed to confirm all $ExpectedRequests requests without errors. Completed=$done, failed=$errors, category=$category. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
     }
 }
 
