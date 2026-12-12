@@ -3,10 +3,11 @@ use crate::local_control;
 use crate::session_context::SessionContext;
 use crate::{ControlPlane, NativeWindowsPlatform};
 use aegis_audit::pipe::{BrokerAuditClient, DEFAULT_PIPE_NAME};
+use aegis_core::AuditSink;
 use aegis_protocol::{AgentRequest, AgentResponse, ResponseStatus};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::Body;
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, TRANSFER_ENCODING};
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -50,7 +51,6 @@ pub fn serve_local(port: u16) -> io::Result<()> {
     };
     let audit_client = BrokerAuditClient::new(DEFAULT_PIPE_NAME);
     audit_client.check_available()?;
-    let audit_pipe_name = DEFAULT_PIPE_NAME.to_owned();
 
     let runtime = Builder::new_current_thread()
         .enable_io()
@@ -69,12 +69,10 @@ pub fn serve_local(port: u16) -> io::Result<()> {
             stream.set_nodelay(true)?;
 
             let store_directory = store_directory.clone();
-            let audit_pipe_name = audit_pipe_name.clone();
             let gateway_session = gateway_session.clone();
             let rate_limiter = Arc::clone(&rate_limiter);
             let service = service_fn(move |request| {
                 let store_directory = store_directory.clone();
-                let audit_pipe_name = audit_pipe_name.clone();
                 let gateway_session = gateway_session.clone();
                 let rate_limiter = Arc::clone(&rate_limiter);
                 async move {
@@ -83,7 +81,7 @@ pub fn serve_local(port: u16) -> io::Result<()> {
                             request,
                             port,
                             &store_directory,
-                            &audit_pipe_name,
+                            BrokerAuditClient::new(DEFAULT_PIPE_NAME),
                             &gateway_session,
                             &rate_limiter,
                         )
@@ -108,14 +106,18 @@ pub fn serve_local(port: u16) -> io::Result<()> {
     })
 }
 
-async fn route_request(
-    request: Request<Incoming>,
+async fn route_request<B>(
+    request: Request<B>,
     port: u16,
     store_directory: &Path,
-    audit_pipe_name: &str,
+    audit: impl AuditSink,
     gateway_session: &GatewaySession,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
-) -> Response<Full<Bytes>> {
+) -> Response<Full<Bytes>>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let unknown_id = "unknown";
     let (parts, body) = request.into_parts();
 
@@ -280,11 +282,7 @@ async fn route_request(
             );
         }
     };
-    let plane = ControlPlane::new(
-        policy,
-        BrokerAuditClient::new(audit_pipe_name.to_owned()),
-        NativeWindowsPlatform,
-    );
+    let plane = ControlPlane::new(policy, audit, NativeWindowsPlatform);
     let session = match SessionContext::for_process(
         agent_id,
         gateway_session.sid.clone(),
@@ -300,7 +298,11 @@ async fn route_request(
         }
     };
     let result = plane.dispatch_with_session(session, agent_request);
-    let status = match result.status {
+    response(response_status(&result), result)
+}
+
+fn response_status(result: &AgentResponse) -> StatusCode {
+    match result.status {
         ResponseStatus::Ok => StatusCode::OK,
         ResponseStatus::Denied => StatusCode::FORBIDDEN,
         ResponseStatus::Error => match result.error.as_ref().map(|error| error.code.as_str()) {
@@ -317,8 +319,7 @@ async fn route_request(
             ) => StatusCode::FORBIDDEN,
             _ => StatusCode::BAD_REQUEST,
         },
-    };
-    response(status, result)
+    }
 }
 
 /// Validate the operation headers before authentication or reading the body.
@@ -528,3 +529,7 @@ mod tests {
         assert!(!limiter.allow_limit("__global__", MAX_GLOBAL_REQUESTS_PER_WINDOW));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/http_routes.rs"]
+mod route_tests;

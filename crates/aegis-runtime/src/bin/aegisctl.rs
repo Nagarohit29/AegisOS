@@ -257,14 +257,11 @@ fn require_approval_handoff() -> io::Result<()> {
     Ok(())
 }
 
-fn issue_approval_interactive() -> io::Result<()> {
-    require_approval_handoff()?;
-    println!("AegisOS local preview approval — no filesystem operation is executed");
-    println!(
-        "Provide the values from one completed, eligible preview. Conflicting previews cannot be approved."
-    );
-    let agent_id = prompt("Agent ID: ")?.trim().to_owned();
-    let detected_sid = current_user_sid().unwrap_or_default();
+// Input collection produces a proposed binding only. The CLI checks the
+// handoff gate before reading a file or prompting, and confirms before issuance.
+type Prompt<'a> = dyn FnMut(&str) -> io::Result<String> + 'a;
+
+fn prompt_user_sid(prompt: &mut Prompt<'_>, detected_sid: String) -> io::Result<String> {
     if !detected_sid.is_empty() {
         println!("  Detected current Windows user SID: {detected_sid}");
     }
@@ -279,28 +276,14 @@ fn issue_approval_interactive() -> io::Result<()> {
             "entered SID does not match the current Windows user",
         ));
     }
-    let user_sid = if user_sid_input.trim().is_empty() {
+    Ok(if user_sid_input.trim().is_empty() {
         detected_sid
     } else {
         user_sid_input.trim().to_owned()
-    };
-    let plan_hash = prompt("Preview plan hash (64 hexadecimal characters): ")?
-        .trim()
-        .to_owned();
-    let action = prompt("Action (create, replace, move, delete): ")?
-        .trim()
-        .to_owned();
-    let source_path = optional_prompt("Exact source path (blank when not applicable): ")?;
-    let destination_path = optional_prompt("Exact destination path (blank when not applicable): ")?;
-    let source_identity =
-        optional_prompt("Source handle identity from preview (blank when not applicable): ")?;
-    let destination_identity =
-        optional_prompt("Destination handle identity from preview (blank when not applicable): ")?;
-    let conflict = optional_prompt("Preview conflict code (must be blank for approval): ")?;
-    let approval_level = prompt("Approval level (user or protected_os): ")?
-        .trim()
-        .to_owned();
-    let protected_os = parse_yes_no(&prompt("Protected OS location? (yes/no): ")?)?;
+    })
+}
+
+fn prompt_scope_and_lifetime(prompt: &mut Prompt<'_>) -> io::Result<(ApprovalScope, u128)> {
     let scope = match prompt("Scope (approved_roots or broader_user_files): ")?.trim() {
         "approved_roots" => ApprovalScope::ApprovedRoots,
         "broader_user_files" => ApprovalScope::BroaderUserFiles,
@@ -321,8 +304,52 @@ fn issue_approval_interactive() -> io::Result<()> {
             "approval lifetime must be 1-60 minutes",
         ));
     }
+    Ok((scope, ttl_minutes))
+}
+
+fn issue_approval_interactive() -> io::Result<()> {
+    require_approval_handoff()?;
+    let (binding, ttl_minutes) = read_interactive_approval(&mut prompt)?;
+    finalize_approval(binding, ttl_minutes)
+}
+
+fn read_interactive_approval(prompt: &mut Prompt<'_>) -> io::Result<(ApprovalBinding, u128)> {
+    println!("AegisOS local preview approval — no filesystem operation is executed");
+    println!(
+        "Provide the values from one completed, eligible preview. Conflicting previews cannot be approved."
+    );
+    let agent_id = prompt("Agent ID: ")?.trim().to_owned();
+    let user_sid = prompt_user_sid(prompt, current_user_sid().unwrap_or_default())?;
+    let plan_hash = prompt("Preview plan hash (64 hexadecimal characters): ")?
+        .trim()
+        .to_owned();
+    let action = prompt("Action (create, replace, move, delete): ")?
+        .trim()
+        .to_owned();
+    let source_path = optional_prompt(prompt, "Exact source path (blank when not applicable): ")?;
+    let destination_path = optional_prompt(
+        prompt,
+        "Exact destination path (blank when not applicable): ",
+    )?;
+    let source_identity = optional_prompt(
+        prompt,
+        "Source handle identity from preview (blank when not applicable): ",
+    )?;
+    let destination_identity = optional_prompt(
+        prompt,
+        "Destination handle identity from preview (blank when not applicable): ",
+    )?;
+    let conflict = optional_prompt(
+        prompt,
+        "Preview conflict code (must be blank for approval): ",
+    )?;
+    let approval_level = prompt("Approval level (user or protected_os): ")?
+        .trim()
+        .to_owned();
+    let protected_os = parse_yes_no(&prompt("Protected OS location? (yes/no): ")?)?;
+    let (scope, ttl_minutes) = prompt_scope_and_lifetime(prompt)?;
     let (staged_artifact_id, staged_artifact_hash, staged_artifact_len) =
-        prompt_staged_artifact(&action)?;
+        prompt_staged_artifact(prompt, &action)?;
 
     let binding = ApprovalBinding {
         agent_id,
@@ -341,15 +368,22 @@ fn issue_approval_interactive() -> io::Result<()> {
         scope,
         protected_os,
     };
-    finalize_approval(binding, ttl_minutes)
+    Ok((binding, ttl_minutes))
 }
 
 fn issue_approval_from_file(path: &str) -> io::Result<()> {
     require_approval_handoff()?;
+    let file = fs::File::open(path)?;
+    let (binding, ttl_minutes) = read_preview_approval(file, &mut prompt)?;
+    finalize_approval(binding, ttl_minutes)
+}
+
+fn read_preview_approval(
+    reader: impl Read,
+    prompt: &mut Prompt<'_>,
+) -> io::Result<(ApprovalBinding, u128)> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(64 * 1024)
-        .read_to_end(&mut bytes)?;
+    reader.take(64 * 1024).read_to_end(&mut bytes)?;
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     let receipt_value = document
         .get("data")
@@ -364,49 +398,11 @@ fn issue_approval_from_file(path: &str) -> io::Result<()> {
             "only an eligible, conflict-free preview can be approved",
         ));
     }
-    let detected_sid = current_user_sid().unwrap_or_default();
-    if !detected_sid.is_empty() {
-        println!("  Detected current Windows user SID: {detected_sid}");
-    }
-    let user_sid_input =
-        prompt("Current Windows user SID (press Enter to accept detected value): ")?;
-    if !detected_sid.is_empty()
-        && !user_sid_input.trim().is_empty()
-        && user_sid_input.trim() != detected_sid
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "entered SID does not match the current Windows user",
-        ));
-    }
-    let user_sid = if user_sid_input.trim().is_empty() {
-        detected_sid
-    } else {
-        user_sid_input.trim().to_owned()
-    };
-    let scope = match prompt("Scope (approved_roots or broader_user_files): ")?.trim() {
-        "approved_roots" => ApprovalScope::ApprovedRoots,
-        "broader_user_files" => ApprovalScope::BroaderUserFiles,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid approval scope",
-            ));
-        }
-    };
-    let ttl_minutes = prompt("Approval lifetime in minutes (1-60): ")?
-        .trim()
-        .parse::<u128>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid approval lifetime"))?;
-    if !(1..=60).contains(&ttl_minutes) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "approval lifetime must be 1-60 minutes",
-        ));
-    }
+    let user_sid = prompt_user_sid(prompt, current_user_sid().unwrap_or_default())?;
+    let (scope, ttl_minutes) = prompt_scope_and_lifetime(prompt)?;
     let action = receipt.action.clone();
     let (staged_artifact_id, staged_artifact_hash, staged_artifact_len) =
-        prompt_staged_artifact(&action)?;
+        prompt_staged_artifact(prompt, &action)?;
     let binding = ApprovalBinding {
         agent_id: receipt.agent_id,
         user_sid,
@@ -424,10 +420,11 @@ fn issue_approval_from_file(path: &str) -> io::Result<()> {
         scope,
         protected_os: receipt.protected_os,
     };
-    finalize_approval(binding, ttl_minutes)
+    Ok((binding, ttl_minutes))
 }
 
 fn prompt_staged_artifact(
+    prompt: &mut Prompt<'_>,
     action: &str,
 ) -> io::Result<(Option<String>, Option<String>, Option<u64>)> {
     if !matches!(action, "create" | "replace") {
@@ -444,8 +441,11 @@ fn prompt_staged_artifact(
     Ok((Some(artifact_id), Some(artifact_hash), Some(artifact_len)))
 }
 
-fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<()> {
-    require_sensitive_output_terminal()?;
+fn confirm_approval(
+    binding: &ApprovalBinding,
+    ttl_minutes: u128,
+    prompt: &mut Prompt<'_>,
+) -> io::Result<bool> {
     println!("\nExact approval summary");
     println!("  Agent: {}", binding.agent_id);
     println!("  User SID: {}", binding.user_sid);
@@ -488,7 +488,12 @@ fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<
         "Type APPROVE {} to issue this one-use approval: ",
         binding.plan_hash
     ))?;
-    if confirmation.trim() != format!("APPROVE {}", binding.plan_hash) {
+    Ok(confirmation.trim() == format!("APPROVE {}", binding.plan_hash))
+}
+
+fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<()> {
+    require_sensitive_output_terminal()?;
+    if !confirm_approval(&binding, ttl_minutes, &mut prompt)? {
         println!("Approval cancelled.");
         return Ok(());
     }
@@ -738,7 +743,7 @@ fn parse_yes_no(value: &str) -> io::Result<bool> {
     }
 }
 
-fn optional_prompt(label: &str) -> io::Result<Option<String>> {
+fn optional_prompt(prompt: &mut Prompt<'_>, label: &str) -> io::Result<Option<String>> {
     let value = prompt(label)?;
     let value = value.trim();
     Ok((!value.is_empty()).then(|| value.to_owned()))
@@ -898,3 +903,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/approval_inputs.rs"]
+mod approval_inputs;
