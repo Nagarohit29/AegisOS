@@ -255,7 +255,7 @@ impl QuarantineStore {
             }
             let operation_id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or(QuarantineError::Storage)?;
             let mut stored = self.load(operation_id)?;
             if stored.record.state == QuarantineState::Prepared
