@@ -255,7 +255,7 @@ def main():
 
         started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.load_workers) as executor:
-            latencies = list(executor.map(run_load_request, range(args.load_requests)))
+            latencies = executor.map(run_load_request, range(args.load_requests))
         elapsed_seconds = time.monotonic() - started
         ordered = sorted(latencies)
         p50 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.50))]
