@@ -99,17 +99,7 @@ def raw_connection_close_seconds(request_bytes):
 def main():
     if not __debug__:
         raise RuntimeError("smoke checks require Python assertions")
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--expected-system-status", type=int, default=501)
-    parser.add_argument("--expect-process-list", action="store_true")
-    parser.add_argument("--check-connection-timeout", action="store_true")
-    parser.add_argument("--load-requests", type=int, default=0)
-    parser.add_argument("--load-workers", type=int, default=8)
-    args = parser.parse_args()
-    if not 0 <= args.load_requests <= 50:
-        parser.error("--load-requests must be between 0 and 50 to stay within the per-agent rate limit")
-    if not 1 <= args.load_workers <= 16:
-        parser.error("--load-workers must be between 1 and 16")
+    args = parse_args()
 
     check_redirected_enrollment()
     [(agent_id, token)] = test_agents(1, process_list=args.expect_process_list)
@@ -139,20 +129,7 @@ def main():
     invalid_content_type["Content-Type"] = "application/jsonp"
     assert request(body, invalid_content_type)[0] == 415
 
-    denied_body = json.dumps({
-        "api_version": 1,
-        "request_id": "smoke-ungranted",
-        "operation": "process_list",
-    })
-    denied_status, denied_payload = request(denied_body, base_headers)
-    if args.expect_process_list:
-        assert denied_status == 200 and denied_payload["status"] == "ok", denied_status
-        processes = denied_payload["data"]["processes"]
-        assert isinstance(processes, list) and len(processes) <= 4096
-        assert isinstance(denied_payload["data"]["truncated"], bool)
-    else:
-        assert denied_status == 403, denied_status
-        assert denied_payload["error"]["code"] == "capability_not_granted"
+    check_process_list(base_headers, args.expect_process_list)
 
     bad_host = dict(base_headers)
     bad_host["Host"] = f"attacker.invalid:{GATEWAY_PORT}"
@@ -303,6 +280,42 @@ def main():
     assert request(body, base_headers)[0] == 401
     check_session_refusal(base_headers, 401, "unauthorized")
 
+    report_results(args, load_summary)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--expected-system-status", type=int, default=501)
+    parser.add_argument("--expect-process-list", action="store_true")
+    parser.add_argument("--check-connection-timeout", action="store_true")
+    parser.add_argument("--load-requests", type=int, default=0)
+    parser.add_argument("--load-workers", type=int, default=8)
+    args = parser.parse_args()
+    if not 0 <= args.load_requests <= 50:
+        parser.error("--load-requests must be between 0 and 50 to stay within the per-agent rate limit")
+    if not 1 <= args.load_workers <= 16:
+        parser.error("--load-workers must be between 1 and 16")
+    return args
+
+
+def check_process_list(base_headers, expect_process_list):
+    denied_body = json.dumps({
+        "api_version": 1,
+        "request_id": "smoke-ungranted",
+        "operation": "process_list",
+    })
+    denied_status, denied_payload = request(denied_body, base_headers)
+    if expect_process_list:
+        assert denied_status == 200 and denied_payload["status"] == "ok", denied_status
+        processes = denied_payload["data"]["processes"]
+        assert isinstance(processes, list) and len(processes) <= 4096
+        assert isinstance(denied_payload["data"]["truncated"], bool)
+    else:
+        assert denied_status == 403, denied_status
+        assert denied_payload["error"]["code"] == "capability_not_granted"
+
+
+def report_results(args, load_summary):
     print("Local API smoke checks passed:")
     print("- redirected CLI enrollment refused without creating credentials")
     print("- bearer token authentication")
