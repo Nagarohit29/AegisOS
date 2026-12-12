@@ -57,6 +57,22 @@ foreach ($stage in @('client startup', 'agent setup', 'requests')) {
     throw "Incomplete soak accepted."
 }
 
+$diagnostics = @(
+    @("requests_completed=1349`r`nrequests_failed=1`r`nfailure=TimeoutError`r`n", '1349', '1', 'TimeoutError'),
+    @("requests_completed=123456789`nrequests_failed=1`nfailure=RuntimeError private-log-text", 'unknown', '1', 'unknown'),
+    @(($valid + "requests_completed=12`nfailure=private-log-text"), 'unknown', '0', 'unknown')
+)
+foreach ($case in $diagnostics) {
+    try { Assert-AegisSoakResult 1 0 $case[0] 1350 }
+    catch {
+        $expected = "Completed=$($case[1]), failed=$($case[2]), category=$($case[3])."
+        if (-not $_.Exception.Message.Contains($expected) -or
+            $_.Exception.Message -match 'private-log-text|123456789') { throw }
+        continue
+    }
+    throw "Failed soak accepted."
+}
+
 # Read the duration validator without invoking the installed-service runner.
 $runner = Get-Command (Join-Path $PSScriptRoot 'soak_installed_broker.ps1')
 $validator = @($runner.Parameters['DurationSeconds'].Attributes |
