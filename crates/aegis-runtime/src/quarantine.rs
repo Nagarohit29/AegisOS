@@ -250,12 +250,12 @@ impl QuarantineStore {
         {
             let entry = entry.map_err(|_| QuarantineError::Storage)?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             let operation_id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or(QuarantineError::Storage)?;
             let mut stored = self.load(operation_id)?;
             if stored.record.state == QuarantineState::Prepared
@@ -316,12 +316,12 @@ impl QuarantineStore {
         {
             let entry = entry.map_err(|_| QuarantineError::Storage)?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             let operation_id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or(QuarantineError::Storage)?;
             let stored = self.load(operation_id)?;
             if stored.record.expires_at_unix_ms <= now {

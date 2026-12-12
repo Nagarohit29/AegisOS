@@ -63,41 +63,52 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         for minute in range(minutes):
             batch_start = started + minute * 60
-            tasks = [
-                (agent_index, request_index, token)
-                for request_index in range(args.requests_per_agent_per_minute)
-                for agent_index, token in enumerate(tokens)
-            ]
-            interval = 60.0 / max(1, len(tasks))
-            futures = []
-            for index, (agent_index, request_index, token) in enumerate(tasks):
-                target = batch_start + index * interval
-                delay = target - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-                request_id = f"soak-{minute}-{agent_index}-{request_index}"
-                futures.append(executor.submit(send_request, token, request_id))
-
-            batch_latencies = []
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    batch_latencies.append(future.result())
-                except Exception as error:  # surfaced with a bounded sample below
-                    failures.append(type(error).__name__)
-
+            batch_latencies, batch_failures = run_minute(
+                executor, tokens, args.requests_per_agent_per_minute, minute, batch_start
+            )
+            failures.extend(batch_failures)
             all_latencies.extend(batch_latencies)
             batch_elapsed = max(0.001, time.monotonic() - batch_start)
             print(
-                f"minute={minute + 1} completed={len(batch_latencies)}/{len(tasks)} "
+                f"minute={minute + 1} completed={len(batch_latencies)}/{total_per_minute} "
                 f"req_per_sec={len(batch_latencies) / batch_elapsed:.2f} "
                 f"p50_ms={percentile(batch_latencies, 0.50):.1f} "
                 f"p95_ms={percentile(batch_latencies, 0.95):.1f}",
                 flush=True,
             )
 
-    elapsed = time.monotonic() - started
+    report_summary(args, len(tokens), all_latencies, failures, time.monotonic() - started)
+
+
+def run_minute(executor, tokens, requests_per_agent, minute, batch_start):
+    failures = []
+    tasks = [
+        (agent_index, request_index, token)
+        for request_index in range(requests_per_agent)
+        for agent_index, token in enumerate(tokens)
+    ]
+    interval = 60.0 / max(1, len(tasks))
+    futures = []
+    for index, (agent_index, request_index, token) in enumerate(tasks):
+        target = batch_start + index * interval
+        delay = target - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        request_id = f"soak-{minute}-{agent_index}-{request_index}"
+        futures.append(executor.submit(send_request, token, request_id))
+
+    batch_latencies = []
+    for future in concurrent.futures.as_completed(futures):
+        try:
+            batch_latencies.append(future.result())
+        except Exception as error:  # surfaced with a bounded sample below
+            failures.append(type(error).__name__)
+    return batch_latencies, failures
+
+
+def report_summary(args, agent_count, all_latencies, failures, elapsed):
     print("AegisOS gateway soak summary:")
-    print(f"agents={len(tokens)}")
+    print(f"agents={agent_count}")
     print(f"duration_seconds={elapsed:.1f}")
     print(f"requests_per_agent_per_minute={args.requests_per_agent_per_minute}")
     print(f"requests_completed={len(all_latencies)}")

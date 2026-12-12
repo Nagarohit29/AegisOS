@@ -120,7 +120,7 @@ impl ApprovalStore {
             let entry = entry?;
             let file_type = entry.file_type()?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             if file_type.is_symlink() || !file_type.is_file() {
@@ -131,7 +131,7 @@ impl ApprovalStore {
             }
             let id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid approval id"))?;
             if !is_hex(id, 32) {
                 return Err(io::Error::new(

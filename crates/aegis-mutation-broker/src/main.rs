@@ -206,72 +206,9 @@ fn run_console(arguments: BrokerArguments) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-static SERVICE_ARGUMENTS: std::sync::OnceLock<BrokerArguments> = std::sync::OnceLock::new();
-#[cfg(windows)]
-static STOP_REQUESTED: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
-#[cfg(windows)]
-static STATUS_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(windows)]
 fn service_dispatcher(arguments: BrokerArguments) -> std::io::Result<()> {
-    use windows_sys::Win32::System::Services::{SERVICE_TABLE_ENTRYW, StartServiceCtrlDispatcherW};
-    SERVICE_ARGUMENTS
-        .set(arguments)
-        .map_err(|_| std::io::Error::other("service arguments already initialized"))?;
-    STOP_REQUESTED
-        .set(Arc::new(AtomicBool::new(false)))
-        .map_err(|_| std::io::Error::other("service stop state already initialized"))?;
-    let mut service_name: Vec<u16> = "AegisMutationBroker"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let table = [
-        SERVICE_TABLE_ENTRYW {
-            lpServiceName: service_name.as_mut_ptr(),
-            lpServiceProc: Some(service_main),
-        },
-        SERVICE_TABLE_ENTRYW::default(),
-    ];
-    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
-    use windows_sys::Win32::System::Services::{
-        RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    };
-    let name: Vec<u16> = "AegisMutationBroker"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let status_handle = unsafe {
-        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_handler), std::ptr::null())
-    };
-    if status_handle.is_null() {
-        return;
-    }
-    STATUS_HANDLE.store(status_handle as usize, std::sync::atomic::Ordering::SeqCst);
-    let mut status = SERVICE_STATUS {
-        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-        dwCurrentState: SERVICE_START_PENDING,
-        dwControlsAccepted: 0,
-        dwWin32ExitCode: 0,
-        dwServiceSpecificExitCode: 0,
-        dwCheckPoint: 1,
-        dwWaitHint: 10_000,
-    };
-    unsafe {
-        SetServiceStatus(status_handle, &status);
-    }
-    let result = (|| {
-        let arguments = SERVICE_ARGUMENTS
-            .get()
-            .cloned()
-            .ok_or_else(|| std::io::Error::other("service arguments unavailable"))?;
+    aegis_audit::service::dispatch("AegisMutationBroker", move |stop, ready| {
+        let arguments = arguments.clone();
         std::fs::create_dir_all(&arguments.data_dir)?;
         let config = BrokerConfig::new(
             false,
@@ -287,58 +224,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, error.code())
             })?;
         let audit = Arc::new(BrokerAuditClient::new(arguments.audit_pipe_name));
-        status.dwCurrentState = SERVICE_RUNNING;
-        status.dwControlsAccepted = SERVICE_ACCEPT_STOP;
-        status.dwCheckPoint = 0;
-        status.dwWaitHint = 0;
-        unsafe {
-            SetServiceStatus(status_handle, &status);
-        }
-        let stop = STOP_REQUESTED
-            .get()
-            .cloned()
-            .ok_or_else(|| std::io::Error::other("service stop state unavailable"))?;
+        ready();
         aegis_mutation_broker::serve_named_pipe(broker, audit, stop)
-    })();
-    status.dwCurrentState = SERVICE_STOPPED;
-    status.dwControlsAccepted = 0;
-    status.dwWin32ExitCode = if result.is_ok() { 0 } else { 1 };
-    unsafe {
-        SetServiceStatus(status_handle, &status);
-    }
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn service_handler(
-    control: u32,
-    _event_type: u32,
-    _event_data: *mut core::ffi::c_void,
-    _context: *mut core::ffi::c_void,
-) -> u32 {
-    use windows_sys::Win32::System::Services::{
-        SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
-        SetServiceStatus,
-    };
-    if control == SERVICE_CONTROL_STOP {
-        if let Some(stop) = STOP_REQUESTED.get() {
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let handle =
-            STATUS_HANDLE.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void;
-        if !handle.is_null() {
-            let status = SERVICE_STATUS {
-                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState: SERVICE_STOP_PENDING,
-                dwControlsAccepted: 0,
-                dwWin32ExitCode: 0,
-                dwServiceSpecificExitCode: 0,
-                dwCheckPoint: 1,
-                dwWaitHint: 10_000,
-            };
-            unsafe {
-                SetServiceStatus(handle, &status);
-            }
-        }
-    }
-    0
+    })
 }

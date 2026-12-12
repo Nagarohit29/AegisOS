@@ -4,7 +4,11 @@
 //! broker's OS identity/ACL. It is not safe to place the checkpoint beside the
 //! journal in a directory writable by the gateway identity.
 
+#[cfg(windows)]
+pub mod identity;
 pub mod pipe;
+#[cfg(windows)]
+pub mod service;
 
 use aegis_core::AuditEvent;
 use fs2::FileExt;
@@ -670,7 +674,10 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub mod protected_key {
-    use super::*;
+    use super::{invalid_data, read_bounded};
+    use std::fs::OpenOptions;
+    use std::io::{self, Write};
+    use std::path::Path;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{

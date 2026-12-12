@@ -213,7 +213,7 @@ impl MutationTransactionStore {
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             let handle = self
@@ -292,7 +292,7 @@ impl MutationTransactionStore {
     fn handle_for_path(&self, path: &Path) -> Result<TransactionHandle, TransactionError> {
         let transaction_id = path
             .file_stem()
-            .and_then(|value| value.to_str())
+            .and_then(std::ffi::OsStr::to_str)
             .ok_or(TransactionError::InvalidRecord)?
             .to_owned();
         if !valid_text(&transaction_id, MAX_TRANSACTION_ID_BYTES) {

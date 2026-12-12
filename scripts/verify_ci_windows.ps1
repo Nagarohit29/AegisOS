@@ -26,6 +26,7 @@ foreach ($scriptPath in $scriptPaths) {
 }
 
 & (Join-Path $PSScriptRoot "test_gateway_runners.ps1")
+& (Join-Path $PSScriptRoot "test_broker_install.ps1")
 
 $mutationInstaller = Get-Content -Raw (Join-Path $repoRoot "scripts\install_mutation_broker.ps1")
 if ($mutationInstaller -match '& \$scExe config') {

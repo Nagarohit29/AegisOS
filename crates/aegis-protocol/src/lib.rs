@@ -166,102 +166,38 @@ impl AgentRequest {
         if self.request_id.len() > MAX_REQUEST_ID_BYTES {
             return Err(RequestValidationError::RequestIdTooLong);
         }
-        match &self.operation {
-            AgentOperation::FileMetadata { path } => {
-                validate_path(path)?;
-            }
+        let (action, source, destination) = match &self.operation {
+            AgentOperation::SystemInfo | AgentOperation::ProcessList => return Ok(()),
+            AgentOperation::FileMetadata { path } => return validate_path(path),
             AgentOperation::FilesystemPreview {
                 action,
                 source,
                 destination,
-            } => {
-                let source_required = matches!(
-                    action,
-                    PreviewAction::Replace | PreviewAction::Move | PreviewAction::Delete
-                );
-                let destination_required = matches!(
-                    action,
-                    PreviewAction::Create | PreviewAction::Replace | PreviewAction::Move
-                );
-                if source_required && source.is_none() {
-                    return Err(RequestValidationError::PreviewSourceRequired);
-                }
-                if !source_required && source.is_some() {
-                    return Err(RequestValidationError::PreviewSourceUnexpected);
-                }
-                if destination_required && destination.is_none() {
-                    return Err(RequestValidationError::PreviewDestinationRequired);
-                }
-                if !destination_required && destination.is_some() {
-                    return Err(RequestValidationError::PreviewDestinationUnexpected);
-                }
-                if let Some(source) = source {
-                    validate_path(source)?;
-                }
-                if let Some(destination) = destination {
-                    validate_path(destination)?;
-                }
-            }
+            } => (*action, source, destination),
             AgentOperation::FilesystemMutation {
                 action,
                 source,
                 destination,
                 session_id,
-                staged_artifact_id,
+                ..
             } => {
-                let source_required = matches!(
-                    action,
-                    MutationAction::Replace | MutationAction::Move | MutationAction::Delete
-                );
-                let destination_required = matches!(
-                    action,
-                    MutationAction::Create | MutationAction::Replace | MutationAction::Move
-                );
-                let artifact_required =
-                    matches!(action, MutationAction::Create | MutationAction::Replace);
-
-                let Some(session_id) = session_id
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                else {
-                    return Err(RequestValidationError::MutationSessionRequired);
-                };
-                if session_id.len() > MAX_SESSION_ID_BYTES {
-                    return Err(RequestValidationError::MutationSessionTooLong);
-                }
-                if source_required && source.is_none() {
-                    return Err(RequestValidationError::PreviewSourceRequired);
-                }
-                if !source_required && source.is_some() {
-                    return Err(RequestValidationError::PreviewSourceUnexpected);
-                }
-                if destination_required && destination.is_none() {
-                    return Err(RequestValidationError::PreviewDestinationRequired);
-                }
-                if !destination_required && destination.is_some() {
-                    return Err(RequestValidationError::PreviewDestinationUnexpected);
-                }
-                if artifact_required {
-                    let Some(artifact_id) = staged_artifact_id
-                        .as_deref()
-                        .filter(|value| !value.trim().is_empty())
-                    else {
-                        return Err(RequestValidationError::MutationArtifactRequired);
-                    };
-                    if artifact_id.len() > MAX_STAGED_ARTIFACT_ID_BYTES {
-                        return Err(RequestValidationError::MutationArtifactTooLong);
-                    }
-                } else if staged_artifact_id.is_some() {
-                    return Err(RequestValidationError::MutationArtifactUnexpected);
-                }
-                if let Some(source) = source {
-                    validate_path(source)?;
-                }
-                if let Some(destination) = destination {
-                    validate_path(destination)?;
-                }
+                validate_session_id(session_id.as_deref())?;
+                (action.preview_action(), source, destination)
             }
-            AgentOperation::SystemInfo | AgentOperation::ProcessList => {}
+        };
+
+        // Preserve the protocol's error order: shape, artifact, then path contents.
+        validate_path_presence(action, source.is_some(), destination.is_some())?;
+        if let AgentOperation::FilesystemMutation {
+            action,
+            staged_artifact_id,
+            ..
+        } = &self.operation
+        {
+            validate_artifact(*action, staged_artifact_id.as_deref())?;
+        }
+        for path in source.iter().chain(destination) {
+            validate_path(path)?;
         }
         Ok(())
     }
@@ -283,6 +219,61 @@ impl AgentRequest {
             mutation_action: self.operation.mutation_action(),
         })
     }
+}
+
+fn validate_session_id(session: Option<&str>) -> Result<(), RequestValidationError> {
+    let session = session
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(RequestValidationError::MutationSessionRequired)?;
+    if session.len() > MAX_SESSION_ID_BYTES {
+        return Err(RequestValidationError::MutationSessionTooLong);
+    }
+    Ok(())
+}
+
+fn validate_path_presence(
+    action: PreviewAction,
+    source: bool,
+    destination: bool,
+) -> Result<(), RequestValidationError> {
+    use RequestValidationError::{
+        PreviewDestinationRequired, PreviewDestinationUnexpected, PreviewSourceRequired,
+        PreviewSourceUnexpected,
+    };
+    if source != action.requires_source() {
+        return Err(if source {
+            PreviewSourceUnexpected
+        } else {
+            PreviewSourceRequired
+        });
+    }
+    if destination != action.requires_destination() {
+        return Err(if destination {
+            PreviewDestinationUnexpected
+        } else {
+            PreviewDestinationRequired
+        });
+    }
+    Ok(())
+}
+
+fn validate_artifact(
+    action: MutationAction,
+    artifact: Option<&str>,
+) -> Result<(), RequestValidationError> {
+    if !matches!(action, MutationAction::Create | MutationAction::Replace) {
+        return match artifact {
+            Some(_) => Err(RequestValidationError::MutationArtifactUnexpected),
+            None => Ok(()),
+        };
+    }
+    let id = artifact
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(RequestValidationError::MutationArtifactRequired)?;
+    if id.len() > MAX_STAGED_ARTIFACT_ID_BYTES {
+        return Err(RequestValidationError::MutationArtifactTooLong);
+    }
+    Ok(())
 }
 
 fn validate_path(path: &str) -> Result<(), RequestValidationError> {
@@ -564,6 +555,40 @@ mod tests {
         assert!(json.contains("session_id"));
         assert!(!json.contains("approval_secret"));
         assert!(!json.contains("user_approval_secret"));
+    }
+
+    #[test]
+    fn mutation_validation_reports_the_first_invalid_field() {
+        let request = |source, session_id, staged_artifact_id| AgentRequest {
+            api_version: API_VERSION,
+            contract_version: CAPABILITY_CONTRACT_VERSION,
+            request_id: "order".into(),
+            operation: AgentOperation::FilesystemMutation {
+                action: MutationAction::Move,
+                source,
+                destination: Some("relative".into()),
+                session_id,
+                staged_artifact_id,
+            },
+        };
+        let invalid = || Some(" ".to_owned());
+        let session = || Some("session".to_owned());
+        assert_eq!(
+            request(None, invalid(), invalid()).validate(),
+            Err(RequestValidationError::MutationSessionRequired)
+        );
+        assert_eq!(
+            request(None, session(), invalid()).validate(),
+            Err(RequestValidationError::PreviewSourceRequired)
+        );
+        assert_eq!(
+            request(invalid(), session(), invalid()).validate(),
+            Err(RequestValidationError::MutationArtifactUnexpected)
+        );
+        assert_eq!(
+            request(invalid(), session(), None).validate(),
+            Err(RequestValidationError::EmptyTarget)
+        );
     }
 
     #[test]

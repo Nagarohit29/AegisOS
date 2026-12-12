@@ -66,6 +66,8 @@ cargo run -p aegis-runtime --bin aegis-agentd -- --port 37651
 
 The gateway listens only on `127.0.0.1` and refuses to start if the audit broker pipe is unavailable. Console broker mode is for development/testing only; its data directory is not protected from the current user.
 
+Both Windows broker installers require a fresh broker data directory under the system ProgramData folder. They leave existing broker data untouched and stop if the shared AegisOS parent is a reparse point, has an untrusted owner, or allows untrusted changes. Inspect any existing installation and preserve its audit history before reinstalling.
+
 For machine installation, first build release binaries and run `scripts\\install_audit_broker.ps1` from elevated PowerShell. It installs a manual-start Windows service under `NT SERVICE\\AegisAuditBroker`, copies the broker into protected Program Files, and creates service-only audit data ACLs under ProgramData. Use `scripts\\manage_audit_broker.ps1 -Action Start|Stop|Restart|Status` for service lifecycle. The installer registers the service as Manual and does not start it. The service was started explicitly for local validation. No automatic startup, firewall rule, or remote access was configured.
 
 ## Agent API

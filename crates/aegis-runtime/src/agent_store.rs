@@ -83,7 +83,7 @@ impl AgentStore {
             let file_type = entry.file_type()?;
             let path = entry.path();
 
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
                 continue;
             }
             if file_type.is_symlink() || !file_type.is_file() {
@@ -110,7 +110,7 @@ impl AgentStore {
             let record: AgentRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             let stem = path
                 .file_stem()
-                .and_then(|v| v.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .unwrap_or_default();
             validate_record(&record)?;
             if record.id != stem {
