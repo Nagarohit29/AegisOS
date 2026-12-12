@@ -10,9 +10,6 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $sourceExe = Join-Path $repoRoot "target\release\aegis-mutation-broker.exe"
 $programDir = Join-Path $env:ProgramFiles "AegisOS\MutationBroker"
 $installedExe = Join-Path $programDir "aegis-mutation-broker.exe"
-$dataParent = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "AegisOS"
-$dataRoot = Join-Path $dataParent "MutationBroker"
-$dataDir = Join-Path $dataRoot "State"
 
 . (Join-Path $PSScriptRoot "broker_install_support.ps1")
 $ClientSid = Initialize-BrokerInstallation -SourceExe $sourceExe -ServiceName $serviceName `
@@ -20,12 +17,10 @@ $ClientSid = Initialize-BrokerInstallation -SourceExe $sourceExe -ServiceName $s
 $scm = Open-BrokerServiceManager
 $service = [IntPtr]::Zero
 $programDirCreated = $false
-$dataRootCreated = $false
+$data = $null
 try {
-    New-BrokerDataDirectory -Path $dataParent -SharedParent
-    New-BrokerDataDirectory -Path $dataRoot
-    $dataRootCreated = $true
-    New-BrokerDataDirectory -Path $dataDir
+    $data = New-BrokerDataTree -Broker "Mutation"
+    $dataDir = $data.Directory
     New-Item -ItemType Directory -Path $programDir | Out-Null
     $programDirCreated = $true
     Copy-Item -LiteralPath $sourceExe -Destination $installedExe -Force
@@ -63,7 +58,7 @@ try {
         [Runtime.InteropServices.Marshal]::FreeHGlobal($binaryPathPointer)
     }
 
-    Protect-BrokerFiles -ProgramDir $programDir -InstalledExe $installedExe -DataRoot $dataRoot `
+    Protect-BrokerFiles -ProgramDir $programDir -InstalledExe $installedExe -DataRoot $data.Root `
         -DataDir $dataDir -ServiceAccount $serviceAccount
     $registration = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     Assert-BrokerRegistration -Registration $registration -ServiceName $serviceName -ServiceAccount $serviceAccount -ServiceSid $serviceSid
@@ -81,7 +76,7 @@ try {
 catch {
     if ($service -ne [IntPtr]::Zero) { [void][AegisBrokerServiceNative]::DeleteService($service) }
     if ($programDirCreated -and (Test-Path -LiteralPath $programDir)) { Remove-Item -LiteralPath $programDir -Recurse -Force -ErrorAction SilentlyContinue }
-    if ($dataRootCreated -and (Test-Path -LiteralPath $dataRoot)) { Remove-Item -LiteralPath $dataRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($null -ne $data -and (Test-Path -LiteralPath $data.Root)) { Remove-Item -LiteralPath $data.Root -Recurse -Force -ErrorAction SilentlyContinue }
     throw
 }
 finally {

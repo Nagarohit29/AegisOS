@@ -201,6 +201,27 @@ function New-BrokerDataDirectory {
     Assert-BrokerDataParent -Attributes $attributes -Descriptor $existing
 }
 
+function New-BrokerDataTree {
+    param([Parameter(Mandatory=$true)][ValidateSet("Audit", "Mutation")][string]$Broker)
+
+    $parent = Join-Path ([Environment]::GetFolderPath("CommonApplicationData")) "AegisOS"
+    $root = Join-Path $parent ($Broker + "Broker")
+    $leaf = if ($Broker -eq "Audit") { "Audit" } else { "State" }
+    $directory = Join-Path $root $leaf
+
+    New-BrokerDataDirectory -Path $parent -SharedParent
+    New-BrokerDataDirectory -Path $root
+    try {
+        New-BrokerDataDirectory -Path $directory
+    }
+    catch {
+        # Only remove the empty root we just created. Never remove the shared parent.
+        [IO.Directory]::Delete($root)
+        throw
+    }
+    return [pscustomobject]@{ Root = $root; Directory = $directory }
+}
+
 function Protect-BrokerFiles {
     param(
         [Parameter(Mandatory=$true)][string]$ProgramDir,
