@@ -74,7 +74,15 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
     let _cleanup = TempCleanup(directory.clone());
     std::fs::create_dir_all(&directory).unwrap();
     let sid = current_user_sid();
-    let pipe_name = format!(r"\\.\pipe\AegisOS.Audit.Test.{}", std::process::id());
+    let prefix = if aegis_audit::pipe::current_app_container_sid()
+        .unwrap()
+        .is_some()
+    {
+        r"\\.\pipe\LOCAL\"
+    } else {
+        r"\\.\pipe\"
+    };
+    let pipe_name = format!("{prefix}AegisOS.Audit.Test.{}", std::process::id());
     let broker = env!("CARGO_BIN_EXE_aegis-audit-broker");
     let child = Command::new(broker)
         .args([
@@ -93,10 +101,10 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
     let mut child = ChildGuard(child);
 
     let client = BrokerAuditClient::new(pipe_name.clone());
-    let mut ready = false;
+    let mut readiness = Err(std::io::Error::other("broker readiness was not checked"));
     for _ in 0..100 {
-        if client.check_available().is_ok() {
-            ready = true;
+        readiness = client.check_available();
+        if readiness.is_ok() {
             break;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -104,7 +112,7 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(ready, "broker named pipe did not become available");
+    readiness.expect("broker named pipe did not become available");
 
     let mut workers = Vec::new();
     for worker in 0..4 {

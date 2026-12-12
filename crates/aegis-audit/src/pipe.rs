@@ -1,7 +1,11 @@
 //! Authenticated append-only local named-pipe protocol.
 #[cfg(windows)]
+mod app_container;
+#[cfg(windows)]
 use crate::AuditStore;
 use aegis_core::{AuditEvent, AuditSink};
+#[cfg(windows)]
+pub use app_container::current_app_container_sid;
 #[cfg(windows)]
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -11,6 +15,17 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\AegisOS.Audit.v1";
+#[cfg(windows)]
+const LOCAL_PREFIX: &str = r"\\.\pipe\LOCAL\";
+/// The container may exchange data and inspect the pipe handle. Generic
+/// write would also include FILE_CREATE_PIPE_INSTANCE.
+#[cfg(windows)]
+pub const LOCAL_CLIENT_ACCESS: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SYNCHRONIZE,
+    };
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+};
 #[cfg(windows)]
 const PROTOCOL_VERSION: u8 = 1;
 #[cfg(windows)]
@@ -133,13 +148,16 @@ impl AuditSink for BrokerAuditClient {
 
 #[cfg(windows)]
 fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if name.starts_with(LOCAL_PREFIX) {
+        options.access_mode(LOCAL_CLIENT_ACCESS);
+    }
     let deadline = std::time::Instant::now() + IO_DEADLINE;
     loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(name)
-        {
+        match options.open(name) {
             Ok(file) => return Ok(file),
             Err(error)
                 if matches!(error.raw_os_error(), Some(2 | 231))
@@ -159,6 +177,57 @@ pub fn serve_named_pipe(
     client_sid: &str,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
+    serve_pipe(store, pipe_name, client_sid, stop, PipeMode::Standard)
+}
+
+/// Only a console broker explicitly using the LOCAL namespace can serve its
+/// own AppContainer. The service and the default audit endpoint stay unchanged.
+#[cfg(windows)]
+pub fn serve_console_named_pipe(
+    store: Arc<Mutex<AuditStore>>,
+    pipe_name: &str,
+    client_sid: &str,
+) -> io::Result<()> {
+    serve_pipe(
+        store,
+        pipe_name,
+        client_sid,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        PipeMode::Console,
+    )
+}
+
+#[cfg(windows)]
+enum PipeMode {
+    Standard,
+    Console,
+}
+
+#[cfg(windows)]
+fn pipe_sddl(mode: PipeMode, pipe_name: &str, client_sid: &str) -> io::Result<String> {
+    if !valid_sid(client_sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid configured client SID",
+        ));
+    }
+    let mut sddl = format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{client_sid})");
+    if matches!(mode, PipeMode::Console) && pipe_name.starts_with(LOCAL_PREFIX) {
+        if let Some(sid) = current_app_container_sid()? {
+            sddl.push_str(&format!("(A;;0x{LOCAL_CLIENT_ACCESS:08x};;;{sid})"));
+        }
+    }
+    Ok(sddl)
+}
+
+#[cfg(windows)]
+fn serve_pipe(
+    store: Arc<Mutex<AuditStore>>,
+    pipe_name: &str,
+    client_sid: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    mode: PipeMode,
+) -> io::Result<()> {
     use std::ptr::null_mut;
     use std::thread;
     use windows_sys::Win32::Foundation::{
@@ -173,13 +242,7 @@ pub fn serve_named_pipe(
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     };
 
-    if !valid_sid(client_sid) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid configured client SID",
-        ));
-    }
-    let sddl = format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{client_sid})");
+    let sddl = pipe_sddl(mode, pipe_name, client_sid)?;
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut descriptor = null_mut();
     let converted = unsafe {
@@ -468,6 +531,30 @@ fn valid_sid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn container_permissions_are_limited_to_local_console_clients() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_CREATE_PIPE_INSTANCE;
+
+        let user = "S-1-5-21-100";
+        let local = r"\\.\pipe\LOCAL\AegisOS.Audit.Test";
+        let unchanged = format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{user})");
+        for (mode, name) in [
+            (PipeMode::Standard, DEFAULT_PIPE_NAME),
+            (PipeMode::Standard, local),
+            (PipeMode::Console, DEFAULT_PIPE_NAME),
+            (PipeMode::Console, r"\\.\pipe\LOCAL-other"),
+        ] {
+            assert_eq!(pipe_sddl(mode, name, user).unwrap(), unchanged);
+        }
+        assert_eq!(LOCAL_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+        let expected = match current_app_container_sid().unwrap() {
+            Some(sid) => format!("{unchanged}(A;;0x00100083;;;{sid})"),
+            None => unchanged,
+        };
+        assert!(pipe_sddl(PipeMode::Console, local, user).unwrap() == expected);
+    }
 
     #[test]
     fn client_protocol_errors_are_nonfatal_but_storage_failures_are_fatal() {
