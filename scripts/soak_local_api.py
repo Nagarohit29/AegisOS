@@ -4,60 +4,38 @@
 import argparse
 import concurrent.futures
 import json
-import re
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
+
+from gateway_test_support import request, test_agents
 
 
-def read_token(path: Path) -> str:
-    text = path.read_text(encoding="utf-8-sig")
-    token = next((line.strip() for line in text.splitlines()
-                  if re.fullmatch(r"[0-9a-f]{64}", line.strip())), None)
-    if not token:
-        raise ValueError(f"no one-time token found in enrollment output: {path}")
-    return token
-
-
-def send_request(url: str, token: str, request_id: str) -> float:
+def send_request(token: str, request_id: str) -> float:
     body = json.dumps({
         "api_version": 1,
         "request_id": request_id,
         "operation": "system_info",
-    }).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        method="POST",
-    )
+    })
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
     started = time.monotonic()
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            status = response.status
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {error.code}: {detail}") from error
+    status, payload = request(body, headers, timeout=10)
     elapsed_ms = (time.monotonic() - started) * 1000
     if status != 200 or payload.get("status") != "ok":
-        raise RuntimeError(f"unexpected gateway response: {status} {payload}")
+        raise RuntimeError(f"unexpected gateway response: {status}")
     return elapsed_ms
 
 
 def percentile(values, fraction):
+    if not values:
+        return float("nan")
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--token-files", nargs="+", required=True, type=Path)
-    parser.add_argument("--url", default="http://127.0.0.1:37652/v1/operations")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--duration-seconds", type=int, default=180)
     parser.add_argument("--requests-per-agent-per-minute", type=int, default=45)
     parser.add_argument("--workers", type=int, default=16)
@@ -70,7 +48,7 @@ def main():
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
 
-    tokens = [read_token(path) for path in args.token_files]
+    tokens = [token for _, token in test_agents(10)]
     total_per_minute = len(tokens) * args.requests_per_agent_per_minute
     if total_per_minute > 550:
         parser.error("total requests per minute must stay below the 600-request global gateway limit")
@@ -96,14 +74,14 @@ def main():
                 if delay > 0:
                     time.sleep(delay)
                 request_id = f"soak-{minute}-{agent_index}-{request_index}"
-                futures.append(executor.submit(send_request, args.url, token, request_id))
+                futures.append(executor.submit(send_request, token, request_id))
 
             batch_latencies = []
             for future in concurrent.futures.as_completed(futures):
                 try:
                     batch_latencies.append(future.result())
                 except Exception as error:  # surfaced with a bounded sample below
-                    failures.append(str(error))
+                    failures.append(type(error).__name__)
 
             all_latencies.extend(batch_latencies)
             batch_elapsed = max(0.001, time.monotonic() - batch_start)

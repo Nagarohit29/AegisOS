@@ -1,7 +1,5 @@
 use crate::agent_store::AgentStore;
-use crate::approval_store::ApprovalStore;
 use crate::local_control;
-use crate::mutation_session::MutationSessionStore;
 use crate::session_context::SessionContext;
 use crate::{ControlPlane, NativeWindowsPlatform};
 use aegis_audit::pipe::{BrokerAuditClient, DEFAULT_PIPE_NAME};
@@ -44,17 +42,12 @@ struct GatewaySession {
 pub fn serve_local(port: u16) -> io::Result<()> {
     let store_directory = AgentStore::default_directory()?;
     let _store = AgentStore::load(&store_directory)?;
-    let approval_directory = ApprovalStore::default_directory()?;
+    // A read-only gateway must never consume an approval, even from an older
+    // client. Leave both the local activation pipe and approval store unopened.
     let gateway_session = GatewaySession {
         sid: local_control::current_process_sid()?,
         session_id: local_control::current_process_session_id()?,
     };
-    let mutation_sessions = Arc::new(MutationSessionStore::new(
-        approval_directory,
-        gateway_session.sid.clone(),
-    )?);
-    let control_server =
-        local_control::start(Arc::clone(&mutation_sessions), gateway_session.sid.clone())?;
     let audit_client = BrokerAuditClient::new(DEFAULT_PIPE_NAME);
     audit_client.check_available()?;
     let audit_pipe_name = DEFAULT_PIPE_NAME.to_owned();
@@ -66,7 +59,6 @@ pub fn serve_local(port: u16) -> io::Result<()> {
         .map_err(io::Error::other)?;
 
     runtime.block_on(async move {
-        let _control_server = control_server;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         println!("AegisOS local API listening on http://127.0.0.1:{port}");
         println!("Loopback only; remote connections are not accepted. Press Ctrl+C to stop.");
@@ -79,13 +71,11 @@ pub fn serve_local(port: u16) -> io::Result<()> {
             let store_directory = store_directory.clone();
             let audit_pipe_name = audit_pipe_name.clone();
             let gateway_session = gateway_session.clone();
-            let mutation_sessions = Arc::clone(&mutation_sessions);
             let rate_limiter = Arc::clone(&rate_limiter);
             let service = service_fn(move |request| {
                 let store_directory = store_directory.clone();
                 let audit_pipe_name = audit_pipe_name.clone();
                 let gateway_session = gateway_session.clone();
-                let mutation_sessions = Arc::clone(&mutation_sessions);
                 let rate_limiter = Arc::clone(&rate_limiter);
                 async move {
                     Ok::<_, Infallible>(
@@ -95,7 +85,6 @@ pub fn serve_local(port: u16) -> io::Result<()> {
                             &store_directory,
                             &audit_pipe_name,
                             &gateway_session,
-                            &mutation_sessions,
                             &rate_limiter,
                         )
                         .await,
@@ -125,16 +114,21 @@ async fn route_request(
     store_directory: &Path,
     audit_pipe_name: &str,
     gateway_session: &GatewaySession,
-    mutation_sessions: &Arc<MutationSessionStore>,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
 ) -> Response<Full<Bytes>> {
     let unknown_id = "unknown";
     let (parts, body) = request.into_parts();
 
-    if parts.method != Method::POST
-        || parts.uri.path() != "/v1/operations"
-        || parts.uri.query().is_some()
-    {
+    let is_session_lookup =
+        parts.method == Method::GET && parts.uri.path() == "/v1/approval-session";
+    let is_operation = parts.method == Method::POST && parts.uri.path() == "/v1/operations";
+    if !is_session_lookup && !is_operation {
+        return response(
+            StatusCode::NOT_FOUND,
+            AgentResponse::failure(unknown_id, "not_found"),
+        );
+    }
+    if is_operation && parts.uri.query().is_some() {
         return response(
             StatusCode::NOT_FOUND,
             AgentResponse::failure(unknown_id, "not_found"),
@@ -176,52 +170,57 @@ async fn route_request(
         );
     }
 
-    let Some(content_type) = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            AgentResponse::failure(unknown_id, "content_type_must_be_json"),
-        );
-    };
-    if parts.headers.get_all(CONTENT_TYPE).iter().count() != 1
-        || !is_supported_json_content_type(content_type)
-    {
-        return response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            AgentResponse::failure(unknown_id, "content_type_must_be_json"),
-        );
-    }
+    let content_length = if is_operation {
+        let Some(content_type) = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                AgentResponse::failure(unknown_id, "content_type_must_be_json"),
+            );
+        };
+        if parts.headers.get_all(CONTENT_TYPE).iter().count() != 1
+            || !is_supported_json_content_type(content_type)
+        {
+            return response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                AgentResponse::failure(unknown_id, "content_type_must_be_json"),
+            );
+        }
 
-    // Require one explicit Content-Length and reject transfer encoding to keep
-    // framing unambiguous. Hyper validates the HTTP syntax before this point.
-    if parts.headers.contains_key(TRANSFER_ENCODING)
-        || parts.headers.get_all(CONTENT_LENGTH).iter().count() != 1
-    {
-        return response(
-            StatusCode::BAD_REQUEST,
-            AgentResponse::failure(unknown_id, "content_length_required"),
-        );
-    }
-    let content_length = parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    let Some(content_length) = content_length else {
-        return response(
-            StatusCode::BAD_REQUEST,
-            AgentResponse::failure(unknown_id, "invalid_content_length"),
-        );
+        // Require one explicit Content-Length and reject transfer encoding to keep
+        // framing unambiguous. Hyper validates the HTTP syntax before this point.
+        if parts.headers.contains_key(TRANSFER_ENCODING)
+            || parts.headers.get_all(CONTENT_LENGTH).iter().count() != 1
+        {
+            return response(
+                StatusCode::BAD_REQUEST,
+                AgentResponse::failure(unknown_id, "content_length_required"),
+            );
+        }
+        let content_length = parts
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        let Some(content_length) = content_length else {
+            return response(
+                StatusCode::BAD_REQUEST,
+                AgentResponse::failure(unknown_id, "invalid_content_length"),
+            );
+        };
+        if content_length > MAX_BODY_BYTES {
+            return response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                AgentResponse::failure(unknown_id, "request_too_large"),
+            );
+        }
+        Some(content_length)
+    } else {
+        None
     };
-    if content_length > MAX_BODY_BYTES {
-        return response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            AgentResponse::failure(unknown_id, "request_too_large"),
-        );
-    }
 
     let Some(authorization) = parts
         .headers
@@ -278,6 +277,15 @@ async fn route_request(
         );
     }
 
+    if is_session_lookup {
+        // This gateway never creates or hands out mutation sessions. Authenticate
+        // and rate-limit before denial, without reading the approval directory.
+        return response(
+            StatusCode::FORBIDDEN,
+            AgentResponse::denied("approval-session-lookup", "capability_not_granted"),
+        );
+    }
+
     let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
         Ok(body) => body.to_bytes(),
         Err(_) => {
@@ -287,7 +295,7 @@ async fn route_request(
             );
         }
     };
-    if body.len() != content_length {
+    if body.len() != content_length.expect("operation requests have a content length") {
         return response(
             StatusCode::BAD_REQUEST,
             AgentResponse::failure(unknown_id, "content_length_mismatch"),
@@ -313,11 +321,10 @@ async fn route_request(
             );
         }
     };
-    let plane = ControlPlane::with_mutation_sessions(
+    let plane = ControlPlane::new(
         policy,
         BrokerAuditClient::new(audit_pipe_name.to_owned()),
         NativeWindowsPlatform,
-        Arc::clone(mutation_sessions),
     );
     let session = match SessionContext::for_process(
         agent_id,

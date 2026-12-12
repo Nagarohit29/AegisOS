@@ -1,18 +1,23 @@
 use aegis_core::{Capability, now_unix_ms};
+use aegis_runtime::DEFAULT_MUTATION_CONFIG;
 use aegis_runtime::agent_store::AgentStore;
 use aegis_runtime::approval_store::{
-    ApprovalBinding, ApprovalScope, ApprovalStore, PreviewReceipt,
+    ApprovalBinding, ApprovalScope, ApprovalStore, IssuedApproval, PreviewReceipt,
 };
-use aegis_runtime::local_control::{self, DEFAULT_CONTROL_PIPE_NAME};
+use aegis_runtime::local_control::{self, ActivationReceipt, DEFAULT_CONTROL_PIPE_NAME};
 use aegis_runtime::quarantine::{QuarantineState, QuarantineStore};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 fn main() -> ExitCode {
-    match run() {
+    report_result(run())
+}
+
+fn report_result(result: io::Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("AegisOS CLI error: {error}");
@@ -126,8 +131,10 @@ fn run() -> io::Result<()> {
             println!("  aegisctl agent create");
             println!("  aegisctl agent list");
             println!("  aegisctl agent revoke <agent-id>");
-            println!("  aegisctl approval issue [--preview-file <path>]");
-            println!("  aegisctl approval activate <approval-id>");
+            if DEFAULT_MUTATION_CONFIG.enabled {
+                println!("  aegisctl approval issue [--preview-file <path>]");
+                println!("  aegisctl approval activate <approval-id>");
+            }
             println!("  aegisctl approval list");
             println!("  aegisctl approval revoke <approval-id>");
             println!("  aegisctl quarantine status <operation-id>");
@@ -193,6 +200,7 @@ fn create_agent() -> io::Result<()> {
         return Ok(());
     }
 
+    require_sensitive_output_terminal()?;
     let mut store = AgentStore::load_default()?;
     let enrolled = store.create_agent_with_roots(&name, &capabilities, &filesystem_roots)?;
     println!("\nAgent enrolled.");
@@ -237,7 +245,20 @@ fn revoke_agent(id: &str) -> io::Result<()> {
     Ok(())
 }
 
+// An eligible preview alone does not imply an agent can use a session. Check
+// before prompting, opening caller-supplied files or touching approval state.
+fn require_approval_handoff() -> io::Result<()> {
+    if !DEFAULT_MUTATION_CONFIG.enabled {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "approval handoff unavailable because the default gateway disables file mutation. Existing approvals can still be listed or revoked.",
+        ));
+    }
+    Ok(())
+}
+
 fn issue_approval_interactive() -> io::Result<()> {
+    require_approval_handoff()?;
     println!("AegisOS local preview approval — no filesystem operation is executed");
     println!(
         "Provide the values from one completed, eligible preview. Conflicting previews cannot be approved."
@@ -324,6 +345,7 @@ fn issue_approval_interactive() -> io::Result<()> {
 }
 
 fn issue_approval_from_file(path: &str) -> io::Result<()> {
+    require_approval_handoff()?;
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(64 * 1024)
@@ -423,6 +445,7 @@ fn prompt_staged_artifact(
 }
 
 fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<()> {
+    require_sensitive_output_terminal()?;
     println!("\nExact approval summary");
     println!("  Agent: {}", binding.agent_id);
     println!("  User SID: {}", binding.user_sid);
@@ -470,18 +493,59 @@ fn finalize_approval(binding: ApprovalBinding, ttl_minutes: u128) -> io::Result<
         return Ok(());
     }
     let mut store = ApprovalStore::load_default()?;
-    let issued = store.issue_persisted(binding, now_unix_ms(), ttl_minutes * 60_000)?;
-    println!("\nApproval issued locally.");
-    println!("  ID: {}", issued.id);
-    println!("  Secret (shown once; do not share): {}", issued.secret);
-    println!("  Expires at (Unix ms): {}", issued.expires_at_unix_ms);
-    println!(
-        "This record is not accepted by the agent HTTP endpoint and does not execute a file operation."
+    let issued = store.issue_persisted(binding.clone(), now_unix_ms(), ttl_minutes * 60_000)?;
+    finish_issuance(
+        issued,
+        |id, secret| local_control::activate(DEFAULT_CONTROL_PIPE_NAME, id, secret, binding),
+        |id| store.revoke_persisted(id),
+    )
+}
+
+fn finish_issuance(
+    issued: IssuedApproval,
+    activate: impl FnOnce(&str, &str) -> io::Result<ActivationReceipt>,
+    revoke: impl FnOnce(&str) -> io::Result<bool>,
+) -> io::Result<()> {
+    let id = issued.id;
+    let result = activate_for_cli(
+        Zeroizing::new(issued.secret),
+        |secret| activate(&id, secret),
+        "Approval issued and activated locally.",
     );
+    if let Err(error) = result {
+        let reason = match revoke(&id) {
+            Ok(true) => return Err(error),
+            Ok(false) => "approval not found".to_owned(),
+            Err(cleanup) => cleanup.kind().to_string(),
+        };
+        return Err(io::Error::other(format!(
+            "{error}. Revocation unconfirmed for approval {id} ({reason}). Check its status before retrying."
+        )));
+    }
+    println!("  ID: {id}");
+    println!("  Expires at (Unix ms): {}", issued.expires_at_unix_ms);
+    Ok(())
+}
+
+// Only the success/failure status crosses into CLI output. A pipe error may
+// contain peer-supplied text, so keep its category without forwarding the body.
+fn activate_for_cli(
+    secret: Zeroizing<String>,
+    activate: impl FnOnce(&str) -> io::Result<ActivationReceipt>,
+    confirmation: &'static str,
+) -> io::Result<()> {
+    let mut receipt = activate(&secret).map_err(|error| {
+        let kind = error.kind();
+        io::Error::new(kind, format!("approval activation failed ({kind})"))
+    })?;
+    receipt.session_id.zeroize();
+    println!("\n{confirmation}");
     Ok(())
 }
 
 fn activate_approval(id: &str) -> io::Result<()> {
+    require_approval_handoff()?;
+    require_sensitive_output_terminal()?;
     let store = ApprovalStore::load_default()?;
     let record = store
         .list()
@@ -525,17 +589,18 @@ fn activate_approval(id: &str) -> io::Result<()> {
     let secret = Zeroizing::new(rpassword::prompt_password(
         "Approval secret (input hidden): ",
     )?);
-    let receipt = local_control::activate(
-        DEFAULT_CONTROL_PIPE_NAME,
-        &record.id,
-        secret.as_str(),
-        record.binding,
-    )?;
-    println!("\nApproval activated locally.");
-    println!("  Session ID: {}", receipt.session_id);
-    println!("  Expires at (Unix ms): {}", receipt.expires_at_unix_ms);
-    println!("The session is held in memory only and is not accepted by agent HTTP.");
-    Ok(())
+    activate_for_cli(
+        secret,
+        |secret| {
+            local_control::activate(
+                DEFAULT_CONTROL_PIPE_NAME,
+                &record.id,
+                secret,
+                record.binding,
+            )
+        },
+        "Approval activated locally.",
+    )
 }
 
 fn list_approvals() -> io::Result<()> {
@@ -683,10 +748,153 @@ fn display_optional(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or("<none>")
 }
 
+fn require_sensitive_output_terminal() -> io::Result<()> {
+    ensure_sensitive_output_is_interactive(io::stdout().is_terminal())
+}
+
+fn ensure_sensitive_output_is_interactive(stdout_is_terminal: bool) -> io::Result<()> {
+    if stdout_is_terminal {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "refusing to display one-time sensitive material unless stdout is an interactive terminal",
+        ))
+    }
+}
+
 fn prompt(label: &str) -> io::Result<String> {
     print!("{label}");
     io::stdout().flush()?;
     let mut value = String::new();
     io::stdin().read_line(&mut value)?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_output_rejects_redirected_stdout() {
+        let error = ensure_sensitive_output_is_interactive(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn sensitive_output_allows_an_interactive_terminal() {
+        ensure_sensitive_output_is_interactive(true).unwrap();
+    }
+
+    const SECRET: &str = "synthetic-approval-secret";
+    const SESSION: &str = "synthetic-session-id";
+
+    fn issued() -> IssuedApproval {
+        IssuedApproval {
+            id: "test-approval".into(),
+            secret: SECRET.into(),
+            expires_at_unix_ms: 42,
+        }
+    }
+
+    fn activate(secret: &str) -> io::Result<ActivationReceipt> {
+        assert!(secret == SECRET);
+        Ok(ActivationReceipt {
+            session_id: SESSION.into(),
+            expires_at_unix_ms: 42,
+        })
+    }
+
+    fn rejected() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("untrusted response: {SECRET} {SESSION}"),
+        )
+    }
+
+    // Capture both real streams, including accidental println!/eprintln! calls
+    // outside the success formatter. Never dump captured credentials on failure.
+    fn check_output(name: &str, confirmation: &str, exercise: impl FnOnce()) {
+        const CHILD: &str = "AEGISCTL_OUTPUT_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            exercise();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("tests::{name}"), "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "output test subprocess failed");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for stream in [&stdout, &stderr] {
+            assert!(!stream.contains(SECRET), "approval secret disclosed");
+            assert!(!stream.contains(SESSION), "session identifier disclosed");
+        }
+        // Also detect an empty test selection or silently swallowed failures.
+        assert_eq!(stdout.matches(confirmation).count(), 1);
+        assert!(stderr.contains("AegisOS CLI error: approval activation failed"));
+    }
+
+    #[test]
+    fn issuance_keeps_credentials_private() {
+        check_output(
+            "issuance_keeps_credentials_private",
+            "Approval issued and activated locally.",
+            || {
+                finish_issuance(
+                    issued(),
+                    |id, secret| {
+                        assert_eq!(id, "test-approval");
+                        activate(secret)
+                    },
+                    |_| panic!("successful issuance must not revoke"),
+                )
+                .unwrap();
+
+                let mut revoked = false;
+                let result = finish_issuance(
+                    issued(),
+                    |_, _| Err(rejected()),
+                    |id| {
+                        assert_eq!(id, "test-approval");
+                        revoked = true;
+                        Ok(true)
+                    },
+                );
+                assert!(revoked);
+                assert_eq!(
+                    result.as_ref().unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(report_result(result), ExitCode::FAILURE);
+            },
+        );
+    }
+
+    #[test]
+    fn activation_keeps_credentials_private() {
+        let confirmation = "Approval activated locally.";
+        check_output("activation_keeps_credentials_private", confirmation, || {
+            activate_for_cli(Zeroizing::new(SECRET.into()), activate, confirmation).unwrap();
+            let result = activate_for_cli(
+                Zeroizing::new(SECRET.into()),
+                |_| Err(rejected()),
+                confirmation,
+            );
+            assert_eq!(report_result(result), ExitCode::FAILURE);
+        });
+    }
+
+    #[test]
+    fn failed_issuance_reports_unconfirmed_revocation_without_raw_errors() {
+        for cleanup in [Ok(false), Err(rejected())] {
+            let error = finish_issuance(issued(), |_, _| Err(rejected()), |_| cleanup).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("Revocation unconfirmed for approval test-approval"));
+            assert!(!message.contains(SECRET));
+            assert!(!message.contains(SESSION));
+        }
+    }
 }

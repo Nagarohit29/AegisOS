@@ -6,9 +6,9 @@ AegisOS is a Windows-first, least-privilege control plane through which local an
 
 ## Current status
 
-**0.1.0 â€” local Windows control foundation in development.** The repository contains a default-deny policy engine, a versioned JSON agent protocol, an on-demand read-only Windows adapter, a broker-owned authenticated audit journal, a local loopback HTTP gateway, and a CLI for agent enrollment/revocation plus local preview approvals. A same-volume, user-approved mutation coordinator now exists behind an explicit development/administrative gate; the installed/default path remains disabled.
+**0.1.0 is a local Windows control foundation in development.** The repository contains a default-deny policy engine, a versioned JSON agent protocol, an on-demand read-only Windows adapter, a broker-owned authenticated audit journal, a local loopback HTTP gateway and a CLI for enrolling and revoking agents and managing existing approvals. The default gateway and installed service keep file mutation disabled.
 
-The gateway is a foreground process only. The AegisOS audit broker Windows service is installed under NT SERVICE\AegisAuditBroker with Manual (demand-start) startup; it is currently running for local testing but will not start automatically after reboot. No firewall rule or remote listener is installed or enabled.
+The gateway is a foreground process only. For local testing, the audit broker must be available. The installed service uses the NT SERVICE\AegisAuditBroker account with Manual (demand-start) startup. No firewall rule or remote listener is installed or enabled.
 
 ## Safety model
 
@@ -47,7 +47,6 @@ Enroll a local agent (interactive; token is shown once):
 cargo run -p aegis-runtime --bin aegisctl -- agent create
 cargo run -p aegis-runtime --bin aegisctl -- agent list
 cargo run -p aegis-runtime --bin aegisctl -- agent revoke <agent-id>
-cargo run -p aegis-runtime --bin aegisctl -- approval issue [--preview-file <path>]
 cargo run -p aegis-runtime --bin aegisctl -- approval list
 cargo run -p aegis-runtime --bin aegisctl -- approval revoke <approval-id>
 ```
@@ -88,17 +87,19 @@ Example system information request:
 }
 ```
 
-Other currently granted operations: `process_list`, read-only `file_metadata`, and read-only `filesystem_preview`. File metadata and preview enrollment require one or more existing absolute directories as explicit approved roots. Preview accepts create, replace, move, and delete intents but only reports eligibility, conflicts, protected-OS approval level, and a plan hash; it never changes files. The default enrollment and installed-service path still expose no writes, shell execution, process termination, or administrative operations. A development-only mutation coordinator can consume a one-use, exact-plan approval after local preview, but only when explicitly constructed with the enabled execution gate; the installed/default path remains disabled. The local `aegisctl approval issue` flow displays the agent, user SID, paths, identities, conflict, scope, protected-OS level, and expiry; the approval secret is not an HTTP field and is never placed in agent logs or audit records. A saved JSON response from `filesystem_preview` can be passed with `--preview-file`; the CLI consumes its embedded receipt rather than requiring the paths to be retyped.
+Agents can also request `process_list`, `file_metadata` and `filesystem_preview` when granted the corresponding read-only capabilities. File metadata and preview require explicit, existing absolute directory roots. Preview reports eligibility, conflicts, the protected-OS approval level and a plan hash for a create, replace, move or delete request. It leaves files unchanged.
+
+**An eligible preview does not enable execution.** The default gateway uses the audit broker but leaves the approval store and `AegisOS.Control.v1` activation pipe unopened. Enrollment rejects the `FileMutation` capability. In this build, `aegisctl approval issue` (including `--preview-file`) and legacy `approval activate` return an error before reading a preview file, prompting for a secret or changing approval state. Use `approval list` to inspect existing records and `approval revoke <approval-id>` to invalidate one.
 
 ### Development-only filesystem mutation execution
 
-The mutation path is intentionally separate from the default gateway and installed-service construction. The local workflow is: obtain a `filesystem_preview` receipt; inspect the exact paths, identities, approved roots, conflict result, protected-OS level, scope, and expiry; issue a one-use approval with `aegisctl approval issue [--preview-file <path>]`; activate it locally with `aegisctl approval activate <approval-id>`; then invoke the explicit execution coordinator with only the short-lived session ID and, when applicable, a staged artifact ID. The approval secret never crosses the agent HTTP boundary and is not written to logs or audit records.
+Only an explicitly constructed development coordinator can execute an approved plan. A one-use approval binds the agent, user, plan and scope. The approval secret stays outside the agent HTTP protocol. A session ID is a separate credential. The default gateway has no approval sessions to distribute. For `GET /v1/approval-session`, it returns HTTP 401 without valid credentials and HTTP 403 to authenticated read-only agents.
 
 Only same-volume regular files in the approved user-space scope are eligible. Create/replace uses a private bounded staging area; move and delete do not accept staged content. Delete is quarantine-first and can be restored locally with `aegisctl quarantine restore <operation-id>`; the executor has no permanent-purge operation. The coordinator fails closed on stale or mismatched plans, conflicts, audit unavailability, invalid sessions, busy scheduling, or deadline expiry. Stable outcomes include `mutation_disabled`, `approval_session_invalid`, `mutation_conflict`, `mutation_recovery_needed`, `mutation_audit_unavailable`, `mutation_busy`, `mutation_deadline_exceeded`, and `mutation_succeeded`.
 
 Broader-user-file access, protected OS paths, cross-volume operations, registry/boot/driver/service/firewall/UAC/ACL changes, shell execution, and process termination are denied or out of scope. The installed broker remains Manual-start and unchanged; enabling this coordinator for production requires a separate explicit rollout decision and an installed-service smoke/replacement test.
 
-Credential records are stored under `%LOCALAPPDATA%\AegisOS\agents` on Windows. Only SHA-256 digests of random 256-bit tokens are persisted; plaintext tokens are displayed once during enrollment. Local preview approvals are stored separately under `%LOCALAPPDATA%\AegisOS\approvals`; approval secrets are displayed once and never persisted. The gateway reloads the credential store on each request so revocation takes effect without a restart.
+Windows stores agent records under `%LOCALAPPDATA%\AegisOS\agents`. Interactive enrollment displays a random 256-bit token once and stores its SHA-256 digest. The separate `%LOCALAPPDATA%\AegisOS\approvals` store holds approval bindings and secret hashes. Lost secrets cannot be recovered. Changing an action, path, scope, protected-OS status, lifetime or secret requires revocation and a new approval.
 
 Initial limits: 32 KiB request body, 8 KiB header buffer, 10-second connection deadline, 64 enrolled agents maximum, 60 requests/minute per agent, and 600 requests/minute globally. Browser-originated requests are rejected.
 
@@ -120,6 +121,8 @@ For repeatable native Windows verification (MSVC environment discovery, formatti
 ```
 
 The verification script also parses the broker installer/service-control/smoke/soak PowerShell scripts. If the installed AegisAuditBroker service is running, it runs scripts/smoke_installed_broker.ps1 against that service; otherwise it runs scripts/smoke_windows_stack.ps1 with an isolated console-mode broker. Both paths verify denied and granted capabilities and run the Python API smoke suite. Python 3.13.17 is installed in user scope on the validated Windows host; the smoke test uses only the Python standard library. It checks live gateway authentication, system information, process enumeration, capability denial, credential revocation, strict JSON media types, malformed HTTP framing (missing/invalid/oversized/conflicting Content-Length and chunked-transfer rejection), duplicate Host/Content-Type/Authorization/Origin rejection, and the 10-second incomplete-header connection deadline.
+
+The smoke and soak runners use a temporary profile and the dedicated test endpoint `127.0.0.1:37652`. The runners verify listener ownership before sending requests. The Python clients no longer accept a custom port, URL, credential path or executable. For offline checks, run `python -E -s -B scripts/test_gateway_clients.py` and `./scripts/test_gateway_runners.ps1` from the repository root.
 
 For a three-minute sustained run with ten isolated test agents against the installed service, run scripts/soak_installed_broker.ps1. It paces 40 requests per agent per minute (400 requests/minute total), samples broker/gateway CPU and memory every five seconds, and leaves the installed Manual-start service running. Resource samples are saved locally under project-docs/. For isolated console-mode development, scripts/soak_windows_stack.ps1 remains available.
 
