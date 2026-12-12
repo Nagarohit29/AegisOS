@@ -75,7 +75,7 @@ def raw_http_status(request_bytes):
             response.extend(chunk)
 
     status_line = bytes(response).split(b"\r\n", 1)[0]
-    match = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: .*)?", status_line)
+    match = re.fullmatch(rb"HTTP/1\.[01] (\d{3})(?: .*)?", status_line)
     assert match, "gateway returned no valid HTTP status line"
     return int(match.group(1))
 
