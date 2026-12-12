@@ -110,7 +110,7 @@ impl AgentStore {
             let record: AgentRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             let stem = path
                 .file_stem()
-                .and_then(|v| v.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .unwrap_or_default();
             validate_record(&record)?;
             if record.id != stem {
