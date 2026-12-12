@@ -131,7 +131,7 @@ impl ApprovalStore {
             }
             let id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid approval id"))?;
             if !is_hex(id, 32) {
                 return Err(io::Error::new(
