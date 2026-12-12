@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, TRANSFER_ENCODING};
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -171,53 +171,12 @@ async fn route_request(
     }
 
     let content_length = if is_operation {
-        let Some(content_type) = parts
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                AgentResponse::failure(unknown_id, "content_type_must_be_json"),
-            );
-        };
-        if parts.headers.get_all(CONTENT_TYPE).iter().count() != 1
-            || !is_supported_json_content_type(content_type)
-        {
-            return response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                AgentResponse::failure(unknown_id, "content_type_must_be_json"),
-            );
+        match operation_content_length(&parts.headers) {
+            Ok(length) => Some(length),
+            Err((status, code)) => {
+                return response(status, AgentResponse::failure(unknown_id, code));
+            }
         }
-
-        // Require one explicit Content-Length and reject transfer encoding to keep
-        // framing unambiguous. Hyper validates the HTTP syntax before this point.
-        if parts.headers.contains_key(TRANSFER_ENCODING)
-            || parts.headers.get_all(CONTENT_LENGTH).iter().count() != 1
-        {
-            return response(
-                StatusCode::BAD_REQUEST,
-                AgentResponse::failure(unknown_id, "content_length_required"),
-            );
-        }
-        let content_length = parts
-            .headers
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok());
-        let Some(content_length) = content_length else {
-            return response(
-                StatusCode::BAD_REQUEST,
-                AgentResponse::failure(unknown_id, "invalid_content_length"),
-            );
-        };
-        if content_length > MAX_BODY_BYTES {
-            return response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                AgentResponse::failure(unknown_id, "request_too_large"),
-            );
-        }
-        Some(content_length)
     } else {
         None
     };
@@ -362,6 +321,37 @@ async fn route_request(
     response(status, result)
 }
 
+/// Validate the operation headers before authentication or reading the body.
+fn operation_content_length(headers: &HeaderMap) -> Result<usize, (StatusCode, &'static str)> {
+    if headers.get_all(CONTENT_TYPE).iter().count() != 1
+        || !headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(is_supported_json_content_type)
+    {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content_type_must_be_json",
+        ));
+    }
+
+    // Hyper checks the syntax. Require one explicit length and no transfer encoding.
+    if headers.contains_key(TRANSFER_ENCODING)
+        || headers.get_all(CONTENT_LENGTH).iter().count() != 1
+    {
+        return Err((StatusCode::BAD_REQUEST, "content_length_required"));
+    }
+    let length = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or((StatusCode::BAD_REQUEST, "invalid_content_length"))?;
+    if length > MAX_BODY_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
+    }
+    Ok(length)
+}
+
 /// Accept only application/json with an optional UTF-8 charset parameter.
 fn is_supported_json_content_type(value: &str) -> bool {
     let mut parameters = value.split(';');
@@ -445,6 +435,50 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_headers_reject_ambiguous_framing_and_prioritize_media_type() {
+        let mut headers = HeaderMap::new();
+        let media_error = Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content_type_must_be_json",
+        ));
+        let length_error = Err((StatusCode::BAD_REQUEST, "content_length_required"));
+        assert_eq!(operation_content_length(&headers), media_error);
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(operation_content_length(&headers), length_error);
+        headers.insert(CONTENT_LENGTH, "1".parse().unwrap());
+        headers.append(CONTENT_LENGTH, "1".parse().unwrap());
+        assert_eq!(operation_content_length(&headers), length_error);
+        headers.insert(CONTENT_LENGTH, "1".parse().unwrap());
+        headers.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+        assert_eq!(operation_content_length(&headers), length_error);
+        headers.append(CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(operation_content_length(&headers), media_error);
+    }
+
+    #[test]
+    fn operation_headers_enforce_the_exact_body_limit() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        headers.insert(CONTENT_LENGTH, "invalid".parse().unwrap());
+        assert_eq!(
+            operation_content_length(&headers),
+            Err((StatusCode::BAD_REQUEST, "invalid_content_length"))
+        );
+        for size in [0, 1, MAX_BODY_BYTES] {
+            headers.insert(CONTENT_LENGTH, size.into());
+            assert_eq!(operation_content_length(&headers), Ok(size));
+        }
+        headers.insert(CONTENT_LENGTH, (MAX_BODY_BYTES + 1).into());
+        assert_eq!(
+            operation_content_length(&headers),
+            Err((StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))
+        );
+    }
 
     #[test]
     fn content_type_accepts_json_and_optional_utf8_charset() {

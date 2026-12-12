@@ -48,6 +48,7 @@ def main():
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
 
+    print("soak_stage=agents", flush=True)
     tokens = [token for _, token in test_agents(10)]
     total_per_minute = len(tokens) * args.requests_per_agent_per_minute
     if total_per_minute > 550:
@@ -58,6 +59,7 @@ def main():
     started = time.monotonic()
     minutes = args.duration_seconds // 60
 
+    print("soak_stage=requests", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         for minute in range(minutes):
             batch_start = started + minute * 60

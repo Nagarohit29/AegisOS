@@ -2,6 +2,28 @@
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 
+# Python normally prefers TMPDIR, while Windows may expand a short TMP path.
+# Exercise the actual child and ensure even an exception restores the parent.
+$savedTemp = $env:TMPDIR
+try {
+    $expectedParent = [IO.Path]::GetTempPath().TrimEnd('\')
+    $env:TMPDIR = $PSScriptRoot
+    $clientParent = Invoke-AegisTestClient {
+        & python.exe -E -s -B -c 'import tempfile; print(tempfile.gettempdir())'
+        if ($LASTEXITCODE -ne 0) { throw "Python temp directory check failed." }
+    }
+    if ($clientParent -ne $expectedParent -or $env:TMPDIR -cne $PSScriptRoot) {
+        throw "Unexpected client or parent temporary directory."
+    }
+    $env:TMPDIR = $null
+    try { Invoke-AegisTestClient { throw "launch failure" } }
+    catch { if ($_.Exception.Message -cne "launch failure") { throw } }
+    if ($null -ne $env:TMPDIR) { throw "Client failed to restore an unset TMPDIR." }
+}
+finally {
+    $env:TMPDIR = $savedTemp
+}
+
 $valid = "requests_completed=1350`r`nrequests_failed=0`r`n"
 Assert-AegisSoakResult 0 0 $valid 1350
 Assert-AegisSoakResult 0 0 "requests_completed=400`nrequests_failed=0" 400
@@ -20,6 +42,19 @@ foreach ($case in $cases) {
         continue
     }
     throw "Invalid soak summary accepted."
+}
+
+foreach ($stage in @('client startup', 'agent setup', 'requests')) {
+    $summary = "private-log-text`n"
+    if ($stage -ne 'client startup') { $summary += "soak_stage=agents`r`n" }
+    if ($stage -eq 'requests') { $summary += "soak_stage=requests`n" }
+    try { Assert-AegisSoakResult 1 42 $summary 1350 }
+    catch {
+        if ($_.Exception.Message -notlike "*Stage=$stage, exit=1, stderr bytes=42." -or
+            $_.Exception.Message -like '*private-log-text*') { throw }
+        continue
+    }
+    throw "Incomplete soak accepted."
 }
 
 # Read the duration validator without invoking the installed-service runner.

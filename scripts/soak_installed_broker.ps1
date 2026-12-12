@@ -39,7 +39,9 @@ try {
     Wait-AegisTestGateway $gatewayProcess $port
     Assert-GatewayTestListener $gatewayProcess $port
     $pythonArguments = '-E -s -B "{0}" --duration-seconds {1} --requests-per-agent-per-minute {2} --workers 16' -f $soakScript, $DurationSeconds, $RequestsPerAgentPerMinute
-    $soakProcess = Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
+    $soakProcess = Invoke-AegisTestClient {
+        Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
+    }
 
     # Keep the process handle so Windows PowerShell 5.1 can read its exit code.
     $null = $soakProcess.Handle
@@ -82,7 +84,7 @@ try {
         throw "Broker did not remain Running with Manual startup through the soak."
     }
 
-    Write-AegisTestResources $resourceSamples.ToArray() $resourceCsv
+    Show-AegisTestResources $resourceSamples.ToArray() $resourceCsv
     Get-Content -LiteralPath $soakLog
     Write-Host ("Installed AegisOS broker + gateway {0}-second soak passed." -f $DurationSeconds)
 }

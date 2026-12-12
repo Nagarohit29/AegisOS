@@ -90,6 +90,20 @@ function Wait-AegisTestAuditPipe {
     throw "Audit broker named pipe did not become available."
 }
 
+# Windows can expand an 8.3 TEMP alias when creating the test root. Give
+# Python the same parent, without deriving its trust boundary from LOCALAPPDATA.
+function Invoke-AegisTestClient {
+    param([Parameter(Mandatory=$true)][scriptblock]$Launch)
+    $previousTemp = $env:TMPDIR
+    try {
+        $env:TMPDIR = [IO.Path]::GetTempPath()
+        & $Launch
+    }
+    finally {
+        $env:TMPDIR = $previousTemp
+    }
+}
+
 function Invoke-AegisTestSmoke {
     param([System.Diagnostics.Process]$Gateway, [int]$Port, [string]$Python, [string]$SmokeScript)
     $rounds = @(
@@ -98,8 +112,10 @@ function Invoke-AegisTestSmoke {
     )
     foreach ($round in $rounds) {
         Assert-GatewayTestListener $Gateway $Port
-        & $Python -E -s -B $SmokeScript --expected-system-status 200 @round
-        if ($LASTEXITCODE -ne 0) { throw "Live Windows gateway smoke test failed." }
+        Invoke-AegisTestClient {
+            & $Python -E -s -B $SmokeScript --expected-system-status 200 @round
+            if ($LASTEXITCODE -ne 0) { throw "Live Windows gateway smoke test failed." }
+        }
     }
 }
 
@@ -110,7 +126,11 @@ function Assert-AegisSoakResult {
     if ($ExitCode -ne 0 -or $ErrorBytes -ne 0 -or $ExpectedRequests -le 0 -or
         $completed.Count -ne 1 -or $completed[0].Groups[1].Value -ne [string]$ExpectedRequests -or
         $failed.Count -ne 1 -or $failed[0].Groups[1].Value -ne '0') {
-        throw "Soak failed to confirm all $ExpectedRequests requests without errors."
+        # Report only known markers and counts, never the raw logs or credentials.
+        $stage = 'client startup'
+        if ($Summary -cmatch '(?m)^soak_stage=requests\r?$') { $stage = 'requests' }
+        elseif ($Summary -cmatch '(?m)^soak_stage=agents\r?$') { $stage = 'agent setup' }
+        throw "Soak failed to confirm all $ExpectedRequests requests without errors. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
     }
 }
 
@@ -136,7 +156,7 @@ function New-AegisResourceSample {
     }
 }
 
-function Write-AegisTestResources {
+function Show-AegisTestResources {
     param([object[]]$Samples, [string]$CsvPath)
     if ($Samples.Count -eq 0) { throw "No gateway resource samples captured." }
     $cpuDelta = ($Samples[-1].BrokerCpuSeconds - $Samples[0].BrokerCpuSeconds) +

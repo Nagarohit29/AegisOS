@@ -39,7 +39,9 @@ try {
     Wait-AegisTestGateway $gatewayProcess $port
     Assert-GatewayTestListener $gatewayProcess $port
     $pythonArguments = '-E -s -B "{0}" --duration-seconds 180 --requests-per-agent-per-minute 45 --workers 16' -f $soakScript
-    $soakProcess = Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
+    $soakProcess = Invoke-AegisTestClient {
+        Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
+    }
 
     # Keep the process handle so Windows PowerShell 5.1 can read its exit code.
     $null = $soakProcess.Handle
@@ -74,7 +76,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Post-soak archive verification failed: $verification" }
     $verification | ForEach-Object { Write-Host $_ }
 
-    Write-AegisTestResources $resourceSamples.ToArray() $resourceCsv
+    Show-AegisTestResources $resourceSamples.ToArray() $resourceCsv
     Get-Content -LiteralPath $soakLog
     Write-Host "AegisOS 3-minute broker/gateway soak passed."
 }
