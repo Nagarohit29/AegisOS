@@ -653,7 +653,9 @@ fn handle_client(
     audit: &aegis_audit::pipe::BrokerAuditClient,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
-    let peer_sid = named_pipe_client_sid(handle)?;
+    // The server keeps this connected pipe open until handle_client returns.
+    let pipe = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+    let peer_sid = aegis_audit::identity::named_pipe_client_sid(pipe)?;
     let peer = PipePeerIdentity::authenticated_local(peer_sid);
     let mut length = [0_u8; 4];
     if !pipe_read_exact(handle, &mut length, stop)? {
@@ -778,100 +780,7 @@ fn write_response(
 }
 
 #[cfg(windows)]
-fn named_pipe_client_sid(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut process_id = 0_u32;
-    if unsafe { GetNamedPipeClientProcessId(handle, &mut process_id) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let mut token = null_mut();
-    let result = (|| {
-        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        token_to_sid(token)
-    })();
-    unsafe {
-        CloseHandle(token);
-        CloseHandle(process);
-    }
-    result
-}
-
-#[cfg(windows)]
-pub fn current_process_sid() -> io::Result<String> {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::TOKEN_QUERY;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = token_to_sid(token);
-    unsafe {
-        CloseHandle(token);
-    }
-    result
-}
-
-#[cfg(windows)]
-fn token_to_sid(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
-
-    let mut required = 0_u32;
-    unsafe {
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut required);
-    }
-    if required == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    if unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            required,
-            &mut required,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
-    let mut sid_text = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = unsafe {
-        let mut length = 0;
-        while *sid_text.add(length) != 0 {
-            length += 1;
-        }
-        String::from_utf16(std::slice::from_raw_parts(sid_text, length))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid SID text"))
-    };
-    unsafe {
-        LocalFree(sid_text.cast());
-    }
-    result
-}
+pub use aegis_audit::identity::current_process_sid;
 
 #[cfg(test)]
 mod tests {

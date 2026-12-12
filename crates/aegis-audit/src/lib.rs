@@ -4,6 +4,8 @@
 //! broker's OS identity/ACL. It is not safe to place the checkpoint beside the
 //! journal in a directory writable by the gateway identity.
 
+#[cfg(windows)]
+pub mod identity;
 pub mod pipe;
 #[cfg(windows)]
 pub mod service;
