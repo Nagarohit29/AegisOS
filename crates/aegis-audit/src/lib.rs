@@ -5,6 +5,8 @@
 //! journal in a directory writable by the gateway identity.
 
 pub mod pipe;
+#[cfg(windows)]
+pub mod service;
 
 use aegis_core::AuditEvent;
 use fs2::FileExt;
