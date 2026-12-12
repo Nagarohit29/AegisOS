@@ -2,17 +2,23 @@
 
 use aegis_audit::pipe::BrokerAuditClient;
 use aegis_core::{AuditEvent, AuditPhase, AuditSink, Capability, PolicyDecision};
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn temp_dir() -> PathBuf {
+const BROKER: &str = env!("CARGO_BIN_EXE_aegis-audit-broker");
+
+fn temp_dir(label: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("aegis-broker-ipc-{}-{nonce}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "aegis-broker-ipc-{label}-{}-{nonce}",
+        std::process::id()
+    ))
 }
 
 struct ChildGuard(Child);
@@ -68,11 +74,17 @@ fn event(id: String) -> AuditEvent {
     }
 }
 
-#[test]
-fn windows_named_pipe_accepts_concurrent_append_only_clients() {
-    let directory = temp_dir();
-    let _cleanup = TempCleanup(directory.clone());
-    std::fs::create_dir_all(&directory).unwrap();
+struct TestBroker {
+    // Drop the process before removing its isolated journal.
+    child: ChildGuard,
+    pipe_name: String,
+    directory: TempCleanup,
+}
+
+fn start_broker(label: &str, stderr: Stdio) -> TestBroker {
+    let directory = temp_dir(label);
+    std::fs::create_dir(&directory).unwrap();
+    let cleanup = TempCleanup(directory.clone());
     let sid = current_user_sid();
     let prefix = if aegis_audit::pipe::current_app_container_sid()
         .unwrap()
@@ -82,9 +94,8 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
     } else {
         r"\\.\pipe\"
     };
-    let pipe_name = format!("{prefix}AegisOS.Audit.Test.{}", std::process::id());
-    let broker = env!("CARGO_BIN_EXE_aegis-audit-broker");
-    let child = Command::new(broker)
+    let pipe_name = format!("{prefix}AegisOS.Audit.Test.{label}.{}", std::process::id());
+    let child = Command::new(BROKER)
         .args([
             "--console",
             "--data-dir",
@@ -95,7 +106,7 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
             &pipe_name,
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let mut child = ChildGuard(child);
@@ -114,9 +125,19 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
     }
     readiness.expect("broker named pipe did not become available");
 
+    TestBroker {
+        child,
+        pipe_name,
+        directory: cleanup,
+    }
+}
+
+#[test]
+fn windows_named_pipe_accepts_concurrent_append_only_clients() {
+    let mut broker = start_broker("concurrent", Stdio::inherit());
     let mut workers = Vec::new();
     for worker in 0..4 {
-        let client = BrokerAuditClient::new(pipe_name.clone());
+        let client = BrokerAuditClient::new(broker.pipe_name.clone());
         workers.push(thread::spawn(move || {
             for index in 0..20 {
                 client
@@ -129,9 +150,12 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
         worker.join().unwrap();
     }
 
-    child.stop();
+    broker.child.stop();
+    verify_sequence(&broker.directory.0, 80);
+}
 
-    let verification = Command::new(broker)
+fn verify_sequence(directory: &Path, expected: u64) {
+    let verification = Command::new(BROKER)
         .args(["--verify", "--data-dir", directory.to_str().unwrap()])
         .output()
         .unwrap();
@@ -141,6 +165,86 @@ fn windows_named_pipe_accepts_concurrent_append_only_clients() {
         String::from_utf8_lossy(&verification.stderr)
     );
     let verification_output = String::from_utf8(verification.stdout).unwrap();
-    assert!(verification_output.contains("audit_archive_verified=true"));
-    assert!(verification_output.contains("committed_sequence=80"));
+    assert!(
+        verification_output
+            .lines()
+            .any(|line| line == "audit_archive_verified=true")
+    );
+    let sequence = format!("committed_sequence={expected}");
+    assert!(
+        verification_output.lines().any(|line| line == sequence),
+        "{verification_output}"
+    );
+}
+
+#[test]
+fn oversized_event_is_isolated_but_unavailable_storage_stops_the_broker() {
+    let mut broker = start_broker("storage", Stdio::piped());
+    let client = BrokerAuditClient::new(broker.pipe_name.clone());
+    let too_large = event("x".repeat(64 * 1024));
+    let rejected = client.append(&too_large).unwrap_err();
+    assert_eq!(rejected.kind(), std::io::ErrorKind::InvalidInput);
+    client.append(&event("committed".into())).unwrap();
+
+    // Simulate an unavailable segment without changing the journal or its ACLs.
+    let segment = broker
+        .directory
+        .0
+        .join("segment-00000000000000000001.jsonl");
+    let committed = std::fs::read(&segment).unwrap();
+    let exclusive = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&segment)
+        .unwrap();
+    let failure = client.append(&event("must-not-commit".into())).unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::Other);
+
+    expect_storage_failure(&mut broker.child);
+    drop(exclusive);
+    assert_eq!(std::fs::read(&segment).unwrap(), committed);
+    verify_sequence(&broker.directory.0, 1);
+}
+
+fn expect_storage_failure(child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker stayed up after storage failure"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    let stderr = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        stderr.starts_with("AegisOS audit broker: audit storage append failed:"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn cancelled_service_validates_the_client_identity_and_leaves_the_store_empty() {
+    use aegis_audit::{AuditStore, pipe::serve_named_pipe};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    let path = temp_dir("cancelled");
+    std::fs::create_dir(&path).unwrap();
+    let directory = TempCleanup(path);
+    let store = Arc::new(Mutex::new(
+        AuditStore::open(&directory.0, [0x42; 32]).unwrap(),
+    ));
+    let name = format!(
+        r"\\.\pipe\AegisOS.Audit.Test.cancelled.{}",
+        std::process::id()
+    );
+    // A pending stop must allow a valid configuration to exit without listening.
+    let stop = Arc::new(AtomicBool::new(true));
+    let error = serve_named_pipe(store.clone(), &name, "invalid", stop.clone()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    serve_named_pipe(store.clone(), &name, &current_user_sid(), stop).unwrap();
+    assert_eq!(store.lock().unwrap().sequence(), 0);
 }
