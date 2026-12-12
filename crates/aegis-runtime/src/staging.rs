@@ -273,7 +273,7 @@ impl StageStore {
             }
             let artifact_id = path
                 .file_stem()
-                .and_then(|value| value.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .ok_or(StageError::Storage)?;
             let record = self.load_record(artifact_id)?;
             if record.artifact.expires_at_unix_ms <= now {
