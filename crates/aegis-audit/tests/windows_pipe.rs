@@ -133,6 +133,43 @@ fn start_broker(label: &str, stderr: Stdio) -> TestBroker {
 }
 
 #[test]
+fn stalled_frame_expires_and_the_next_append_is_durable() {
+    use aegis_audit::pipe::LOCAL_CLIENT_ACCESS;
+    use std::io::Write;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+    let mut broker = start_broker("stalled", Stdio::inherit());
+    // The readiness probe may still own the single instance.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stalled = loop {
+        match std::fs::OpenOptions::new()
+            .access_mode(LOCAL_CLIENT_ACCESS)
+            .open(&broker.pipe_name)
+        {
+            Ok(pipe) => break pipe,
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND)
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("could not open test pipe: {error}"),
+        }
+    };
+    // Leave the length prefix incomplete. Keep the handle open so only
+    // the broker's read deadline can free the instance for the next client.
+    stalled.write_all(&[1]).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    let client = BrokerAuditClient::new(broker.pipe_name.clone());
+    client.append(&event("after-timeout".into())).unwrap();
+    drop(stalled);
+    broker.child.stop();
+    verify_sequence(&broker.directory.0, 1);
+}
+
+#[test]
 fn windows_named_pipe_accepts_concurrent_append_only_clients() {
     let mut broker = start_broker("concurrent", Stdio::inherit());
     let mut workers = Vec::new();

@@ -35,6 +35,31 @@ const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(windows)]
 const ACK_BYTE: u8 = 0xA5;
 
+/// Authorization and completion often arrive back to back on separate
+/// connections. Retry promptly during handoff, then return to the idle
+/// interval instead of polling at a high rate while the pipe is quiet.
+#[cfg(any(windows, test))]
+struct PipeBackoff {
+    delay_ms: u64,
+    idle_ms: u64,
+}
+
+#[cfg(any(windows, test))]
+impl PipeBackoff {
+    fn new(idle_ms: u64) -> Self {
+        Self {
+            delay_ms: 1,
+            idle_ms,
+        }
+    }
+
+    fn next_delay(&mut self) -> std::time::Duration {
+        let delay = self.delay_ms;
+        self.delay_ms = (delay * 2).min(self.idle_ms);
+        std::time::Duration::from_millis(delay)
+    }
+}
+
 #[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +181,7 @@ fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
         options.access_mode(LOCAL_CLIENT_ACCESS);
     }
     let deadline = std::time::Instant::now() + IO_DEADLINE;
+    let mut retry = PipeBackoff::new(10);
     loop {
         match options.open(name) {
             Ok(file) => return Ok(file),
@@ -163,7 +189,7 @@ fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
                 if matches!(error.raw_os_error(), Some(2 | 231))
                     && std::time::Instant::now() < deadline =>
             {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(retry.next_delay());
             }
             Err(error) => return Err(error),
         }
@@ -283,6 +309,7 @@ fn serve_pipe(
             return Err(io::Error::last_os_error());
         }
 
+        let mut listen = PipeBackoff::new(20);
         let connected = loop {
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break false;
@@ -296,7 +323,7 @@ fn serve_pipe(
                 break true;
             }
             if error == ERROR_PIPE_LISTENING {
-                thread::sleep(std::time::Duration::from_millis(20));
+                thread::sleep(listen.next_delay());
                 continue;
             }
             break false;
@@ -427,6 +454,7 @@ fn pipe_read_exact(
     use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, GetLastError};
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     let deadline = std::time::Instant::now() + IO_DEADLINE;
+    let mut retry = PipeBackoff::new(5);
     let mut offset = 0;
     while offset < buffer.len() {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -442,28 +470,24 @@ fn pipe_read_exact(
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0 {
-            if read == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            } else {
-                offset += read as usize;
-            }
+        if ok != 0 && read != 0 {
+            offset += read as usize;
             continue;
         }
-        let error = unsafe { GetLastError() };
-        if error == ERROR_NO_DATA {
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "audit IPC read deadline exceeded",
-                ));
+        if ok == 0 {
+            match unsafe { GetLastError() } {
+                ERROR_NO_DATA => {}
+                ERROR_BROKEN_PIPE => return Ok(false),
+                code => return Err(io::Error::from_raw_os_error(code as i32)),
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        } else if error == ERROR_BROKEN_PIPE {
-            return Ok(false);
-        } else {
-            return Err(io::Error::last_os_error());
         }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "audit IPC read deadline exceeded",
+            ));
+        }
+        std::thread::sleep(retry.next_delay());
     }
     Ok(true)
 }
@@ -531,6 +555,20 @@ fn valid_sid(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_retries_start_fast_and_settle_at_the_idle_interval() {
+        for (idle, expected) in [
+            (5, [1, 2, 4, 5, 5, 5, 5]),
+            (10, [1, 2, 4, 8, 10, 10, 10]),
+            (20, [1, 2, 4, 8, 16, 20, 20]),
+        ] {
+            let mut wait = PipeBackoff::new(idle);
+            for ms in expected {
+                assert_eq!(wait.next_delay(), std::time::Duration::from_millis(ms));
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]
