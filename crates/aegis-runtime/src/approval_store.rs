@@ -38,6 +38,38 @@ pub struct ApprovalBinding {
     pub protected_os: bool,
 }
 
+/// Reserve a staging owner before the artifact ID and digest exist. This
+/// grants no access. Only issuance persists a grant and returns its secret.
+pub struct PendingApproval(String);
+
+impl PendingApproval {
+    pub fn reserve() -> io::Result<Self> {
+        random_hex(16).map(Self)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0
+    }
+
+    pub fn issue_persisted(
+        self,
+        store: &mut ApprovalStore,
+        binding: ApprovalBinding,
+        now_unix_ms: u128,
+        ttl_ms: u128,
+    ) -> io::Result<IssuedApproval> {
+        let issued = store
+            .issue_with_id(self.0, binding, now_unix_ms, ttl_ms)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid approval binding"))?;
+        let record = store.records.get(&issued.id).expect("issued record exists");
+        if let Err(error) = store.persist_record(&issued.id, record) {
+            store.records.remove(&issued.id);
+            return Err(error);
+        }
+        Ok(issued)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedApproval {
     pub id: String,
@@ -233,11 +265,21 @@ impl ApprovalStore {
         now_unix_ms: u128,
         ttl_ms: u128,
     ) -> Result<IssuedApproval, ApprovalError> {
+        let id = random_hex(16).map_err(|_| ApprovalError::InvalidBinding)?;
+        self.issue_with_id(id, binding, now_unix_ms, ttl_ms)
+    }
+
+    fn issue_with_id(
+        &mut self,
+        id: String,
+        binding: ApprovalBinding,
+        now_unix_ms: u128,
+        ttl_ms: u128,
+    ) -> Result<IssuedApproval, ApprovalError> {
         validate_binding(&binding)?;
-        if ttl_ms == 0 {
+        if ttl_ms == 0 || self.records.contains_key(&id) {
             return Err(ApprovalError::InvalidBinding);
         }
-        let id = random_hex(16).map_err(|_| ApprovalError::InvalidBinding)?;
         let secret = random_hex(32).map_err(|_| ApprovalError::InvalidBinding)?;
         let secret_hash: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
@@ -265,15 +307,7 @@ impl ApprovalStore {
         now_unix_ms: u128,
         ttl_ms: u128,
     ) -> io::Result<IssuedApproval> {
-        let issued = self
-            .issue(binding, now_unix_ms, ttl_ms)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid approval binding"))?;
-        let record = self.records.get(&issued.id).expect("issued record exists");
-        if let Err(error) = self.persist_record(&issued.id, record) {
-            self.records.remove(&issued.id);
-            return Err(error);
-        }
-        Ok(issued)
+        PendingApproval::reserve()?.issue_persisted(self, binding, now_unix_ms, ttl_ms)
     }
 
     pub fn consume(
@@ -494,7 +528,7 @@ fn random_hex(byte_count: usize) -> io::Result<String> {
     Ok(encode_hex(&bytes))
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -504,7 +538,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     output
 }
 
-fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_hex_32(value: &str) -> Option<[u8; 32]> {
     if !is_hex(value, 64) {
         return None;
     }

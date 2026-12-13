@@ -98,6 +98,17 @@ fn staged_and_quarantined_plans_require_the_matching_artifact() {
                 is_reparse: false,
                 readonly: false,
             });
+            item.plan_digest = plan_digest(&item.plan).unwrap();
+            assert_eq!(
+                broker.authorize(&item, &peer, 1_000),
+                Err(BrokerError::InvalidRequest)
+            );
+            item.plan.replacement = Some(aegis_core::ReplacementBinding {
+                destination_version: [1; 32],
+                staged_file_index: 7,
+                staged_sha256: [2; 32],
+                staged_len: 3,
+            });
         }
         item.plan_digest = plan_digest(&item.plan).unwrap();
         assert_eq!(

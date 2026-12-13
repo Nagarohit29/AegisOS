@@ -82,6 +82,15 @@ pub struct MutationPathIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementBinding {
+    /// Approved digest of the original bytes and access descriptor.
+    pub destination_version: [u8; 32],
+    pub staged_file_index: u64,
+    pub staged_sha256: [u8; 32],
+    pub staged_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationPlan {
     pub action: FilesystemMutationAction,
     pub approved_root: PathBuf,
@@ -91,6 +100,8 @@ pub struct MutationPlan {
     pub expected_destination: Option<MutationPathIdentity>,
     pub staged_artifact_path: Option<PathBuf>,
     pub quarantine_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<ReplacementBinding>,
 }
 
 pub trait MutationPlatform {

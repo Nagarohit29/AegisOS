@@ -15,6 +15,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, OPEN_EXISTING, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 
+#[cfg(feature = "experimental-txf")]
+mod replacement;
+
 const MAX_PATH_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,8 @@ impl Drop for FileHandle {
 struct PathObservation {
     identity: MutationPathIdentity,
     final_path: String,
+    #[cfg(feature = "experimental-txf")]
+    links: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -215,8 +220,6 @@ impl MutationPlatform for WindowsMutationAdapter {
             destination_name,
             Some(&staged.identity),
             Some(&destination_parent_observation.identity),
-            None,
-            false,
         )
     }
 
@@ -238,22 +241,13 @@ impl MutationPlatform for WindowsMutationAdapter {
         if existing.identity.readonly {
             return Err(error("readonly_denied"));
         }
-        let staged = self.require_staged(plan, &destination_parent_observation)?;
-        let destination_parent = destination
-            .parent()
-            .ok_or_else(|| error("parent_missing"))?;
-        let destination_name = destination
-            .file_name()
-            .ok_or_else(|| error("invalid_path"))?;
-        rename_handle_pinned(
-            plan.staged_artifact_path.as_deref().unwrap(),
-            destination_parent,
-            destination_name,
-            Some(&staged.identity),
-            Some(&destination_parent_observation.identity),
-            Some(approved),
-            true,
-        )
+        self.require_staged(plan, &destination_parent_observation)?;
+        #[cfg(feature = "experimental-txf")]
+        {
+            replacement::commit(plan, destination, approved)
+        }
+        #[cfg(not(feature = "experimental-txf"))]
+        Err(error("mutation_disabled"))
     }
 
     fn move_same_volume(&self, plan: &MutationPlan) -> Result<(), Self::Error> {
@@ -290,8 +284,6 @@ impl MutationPlatform for WindowsMutationAdapter {
             destination_name,
             Some(&source_observation.identity),
             Some(&destination_parent_observation.identity),
-            None,
-            false,
         )?;
         Ok(())
     }
@@ -328,8 +320,6 @@ impl MutationPlatform for WindowsMutationAdapter {
             quarantine_name,
             Some(&source_observation.identity),
             Some(&quarantine_parent_observation.identity),
-            None,
-            false,
         )?;
         Ok(())
     }
@@ -341,8 +331,6 @@ pub fn rename_handle_pinned(
     destination_name: &OsStr,
     expected_source: Option<&MutationPathIdentity>,
     expected_parent: Option<&MutationPathIdentity>,
-    expected_destination: Option<&MutationPathIdentity>,
-    replace: bool,
 ) -> Result<(), WindowsMutationError> {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -391,7 +379,11 @@ pub fn rename_handle_pinned(
         .as_os_str()
         .encode_wide()
         .collect::<Vec<_>>();
-    validate_rename_destination(&destination_path, expected_destination, replace)?;
+    // The filesystem makes the final no-overwrite decision. Only the
+    // isolated replacement backend may change existing file contents.
+    if observe_path(&destination_path)?.is_some() {
+        return Err(error("destination_conflict"));
+    }
 
     let file_name_size = rename_name_wide
         .len()
@@ -403,7 +395,7 @@ pub fn rename_handle_pinned(
     let mut buffer = vec![0_u8; buffer_size];
     let rename_info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
     unsafe {
-        (*rename_info).Anonymous.ReplaceIfExists = replace;
+        (*rename_info).Anonymous.ReplaceIfExists = false;
         (*rename_info).RootDirectory = null_mut();
         (*rename_info).FileNameLength = file_name_size as u32;
         std::ptr::copy_nonoverlapping(
@@ -453,52 +445,6 @@ fn validate_destination_name(destination_name: &OsStr) -> Result<(), WindowsMuta
     let units = destination_name.encode_wide().count();
     if units == 0 || units > (u32::MAX as usize / size_of::<u16>()) {
         return Err(error("invalid_destination_name"));
-    }
-
-    Ok(())
-}
-
-// Release the inspection handle before SetFileInformationByHandle. The caller
-// keeps the source and parent handles open throughout the rename.
-fn validate_rename_destination(
-    destination_path: &Path,
-    expected_destination: Option<&MutationPathIdentity>,
-    replace: bool,
-) -> Result<(), WindowsMutationError> {
-    if let Some(expected_destination) = expected_destination {
-        let destination_handle = open_handle_with_access(
-            destination_path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        )
-        .map_err(|open_error| {
-            if open_error.win32_code == ERROR_FILE_NOT_FOUND
-                || open_error.win32_code == ERROR_PATH_NOT_FOUND
-            {
-                error("destination_missing")
-            } else {
-                open_error
-            }
-        })?;
-        let destination_observation = observe_handle(&destination_handle)?;
-        if destination_observation.identity.is_directory
-            || destination_observation.identity.is_reparse
-        {
-            return Err(error("regular_file_required"));
-        }
-        if &destination_observation.identity != expected_destination {
-            return Err(error("identity_changed"));
-        }
-        if destination_observation.identity.readonly {
-            return Err(error("readonly_denied"));
-        }
-    } else {
-        if replace {
-            return Err(error("destination_missing"));
-        }
-        if observe_path(destination_path)?.is_some() {
-            return Err(error("destination_conflict"));
-        }
     }
 
     Ok(())
@@ -556,11 +502,15 @@ fn open_handle_with_access(
 }
 
 fn observe_handle(handle: &FileHandle) -> Result<PathObservation, WindowsMutationError> {
+    observe_raw_handle(handle.0)
+}
+
+fn observe_raw_handle(handle: HANDLE) -> Result<PathObservation, WindowsMutationError> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(handle.0, &mut information) } == 0 {
+    if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
         return Err(last_error("GetFileInformationByHandle"));
     }
-    let final_path = final_path_from_handle(handle.0)?;
+    let final_path = final_path_from_handle(handle)?;
     let attributes = information.dwFileAttributes;
     Ok(PathObservation {
         identity: MutationPathIdentity {
@@ -574,6 +524,8 @@ fn observe_handle(handle: &FileHandle) -> Result<PathObservation, WindowsMutatio
             readonly: attributes & FILE_ATTRIBUTE_READONLY != 0,
         },
         final_path,
+        #[cfg(feature = "experimental-txf")]
+        links: information.nNumberOfLinks,
     })
 }
 
@@ -688,6 +640,7 @@ mod tests {
             expected_destination,
             staged_artifact_path: Some(staged.to_owned()),
             quarantine_path: None,
+            replacement: None,
         }
     }
 
@@ -715,8 +668,6 @@ mod tests {
             OsStr::new("destination.txt"),
             Some(&source_identity),
             Some(&parent_identity),
-            None,
-            false,
         )
         .unwrap_err();
 
@@ -744,8 +695,6 @@ mod tests {
             OsStr::new("destination.txt"),
             Some(&source_identity),
             Some(&parent_identity),
-            None,
-            false,
         )
         .unwrap_err();
 
@@ -779,6 +728,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(not(feature = "experimental-txf"))]
+    #[test]
+    fn default_adapter_refuses_replacement_even_with_valid_identities() {
+        let root = temp_dir("disabled-replace");
+        fs::create_dir_all(&root).unwrap();
+        let dest = write_file(&root, "dest", b"old");
+        let staged = write_file(&root, "stage", b"new");
+        let adapter = WindowsMutationAdapter::new();
+        let mut plan = create_plan(&root, &dest, &staged, Some(identity(&adapter, &dest)));
+        plan.action = FilesystemMutationAction::Replace;
+        assert_eq!(adapter.apply(&plan).unwrap_err().code, "mutation_disabled");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert_eq!(fs::read(&staged).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "experimental-txf")]
     #[test]
     fn replace_requires_matching_destination_identity_and_consumes_staged_file() {
         let root = temp_dir("replace");
@@ -794,9 +760,17 @@ mod tests {
             source_path: None,
             destination_path: Some(destination.clone()),
             expected_source: None,
-            expected_destination: Some(expected),
+            expected_destination: Some(expected.clone()),
             staged_artifact_path: Some(staged.clone()),
             quarantine_path: None,
+            replacement: Some(aegis_core::ReplacementBinding {
+                destination_version: adapter
+                    .replacement_version(&root, &destination, &expected)
+                    .unwrap(),
+                staged_file_index: identity(&adapter, &staged).file_index,
+                staged_sha256: <sha2::Sha256 as sha2::Digest>::digest(b"new").into(),
+                staged_len: 3,
+            }),
         };
         let unbound = MutationPlan {
             expected_destination: None,
@@ -850,6 +824,7 @@ mod tests {
             expected_destination: Some(identity(&adapter, &destination)),
             staged_artifact_path: Some(staged.clone()),
             quarantine_path: None,
+            replacement: None,
         };
         let result = adapter.replace(&plan);
         fs::set_permissions(&destination, original).unwrap();
@@ -875,6 +850,7 @@ mod tests {
             expected_destination: None,
             staged_artifact_path: None,
             quarantine_path: None,
+            replacement: None,
         };
 
         adapter.move_same_volume(&plan).unwrap();
@@ -901,6 +877,7 @@ mod tests {
             expected_destination: None,
             staged_artifact_path: None,
             quarantine_path: Some(quarantine_path.clone()),
+            replacement: None,
         };
 
         adapter.quarantine_delete(&plan).unwrap();

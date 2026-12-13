@@ -492,6 +492,18 @@ impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
             None
         };
 
+        let replacement = if action == FilesystemMutationAction::Replace {
+            let binding = approved_replacement_binding(&binding.approval_binding)?;
+            if !cfg!(all(windows, feature = "experimental-txf")) {
+                return Err(PlatformError {
+                    code: "mutation_disabled",
+                });
+            }
+            Some(binding)
+        } else {
+            None
+        };
+
         let transaction_id = mutation_transaction_id(request_id);
         let source_identity = binding.approval_binding.source_identity.clone();
         let destination_identity = binding.approval_binding.destination_identity.clone();
@@ -608,6 +620,7 @@ impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
             expected_destination,
             staged_artifact_path: staged_path,
             quarantine_path,
+            replacement,
         };
 
         sessions
@@ -732,6 +745,82 @@ fn validate_mutation_binding(
         }
     }
     Ok(())
+}
+
+/// Bind a metadata-only preview to the original bytes and permissions at the
+/// trusted local approval boundary, before the approval is displayed or issued.
+/// The gateway never calls this and never receives the content fingerprint.
+#[cfg(all(windows, feature = "experimental-txf"))]
+pub fn bind_local_replacement(
+    root: &Path,
+    staged: &staging::StagedArtifact,
+    approval: &mut approval_store::ApprovalBinding,
+) -> Result<(), PlatformError> {
+    let invalid = PlatformError {
+        code: "approval_binding_mismatch",
+    };
+    if approval.action != "replace"
+        || approval.protected_os
+        || approval.conflict.is_some()
+        || approval.scope != approval_store::ApprovalScope::ApprovedRoots
+    {
+        return Err(invalid);
+    }
+    let text = approval
+        .destination_identity
+        .as_deref()
+        .ok_or_else(|| invalid.clone())?;
+    let expected = approved_replacement_destination(Some(text))?;
+    let mut identity: Value = serde_json::from_str(text).map_err(|_| invalid.clone())?;
+    if identity.get("version").is_some()
+        || identity.get("staged_index").is_some()
+        || staged.owner_sid != approval.user_sid
+        || staged.destination_volume_serial != expected.volume_serial
+        || approval.staged_artifact_id.as_deref() != Some(staged.artifact_id.as_str())
+        || approval.staged_artifact_hash.as_deref() != Some(staged.content_hash.as_str())
+        || approval.staged_artifact_len != Some(staged.byte_length)
+    {
+        return Err(invalid);
+    }
+    identity["staged_index"] =
+        Value::from(staged.payload_file_index.ok_or_else(|| invalid.clone())?);
+    let path = approval.destination_path.as_deref().ok_or(invalid)?;
+    let version = aegis_windows::WindowsMutationAdapter::new()
+        .replacement_version(root, Path::new(path), &expected)
+        .map_err(|_| PlatformError {
+            code: "mutation_conflict",
+        })?;
+    identity["version"] = Value::String(approval_store::encode_hex(&version));
+    approval.destination_identity = Some(identity.to_string());
+    Ok(())
+}
+
+fn approved_replacement_binding(
+    approval: &approval_store::ApprovalBinding,
+) -> Result<aegis_core::ReplacementBinding, PlatformError> {
+    let invalid = || PlatformError {
+        code: "approval_binding_mismatch",
+    };
+    let identity: Value = serde_json::from_str(
+        approval
+            .destination_identity
+            .as_deref()
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
+    let digest = |text: Option<&str>| {
+        text.and_then(approval_store::decode_hex_32)
+            .ok_or_else(invalid)
+    };
+    Ok(aegis_core::ReplacementBinding {
+        destination_version: digest(identity.get("version").and_then(Value::as_str))?,
+        staged_file_index: identity
+            .get("staged_index")
+            .and_then(Value::as_u64)
+            .ok_or_else(invalid)?,
+        staged_sha256: digest(approval.staged_artifact_hash.as_deref())?,
+        staged_len: approval.staged_artifact_len.ok_or_else(invalid)?,
+    })
 }
 
 fn approved_replacement_destination(
@@ -1078,7 +1167,9 @@ impl ReadOnlyPlatform for NativeWindowsPlatform {
             let code = match error.code {
                 "approved_root_violation" => "target_outside_approved_root",
                 "protected_path" => "protected_os_mutation_disabled",
-                "destination_conflict" | "identity_changed" => "mutation_conflict",
+                "destination_conflict" | "destination_missing" | "identity_changed" => {
+                    "mutation_conflict"
+                }
                 "cross_volume" => "mutation_cross_volume",
                 "readonly_denied" => "mutation_access_denied",
                 other => other,

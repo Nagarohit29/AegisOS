@@ -1,7 +1,5 @@
-//! Windows read-only system adapter.
-//!
-//! This crate deliberately exposes inspection only. It does not open process
-//! handles, read command lines, terminate processes, or mutate system state.
+//! Windows inspection and explicitly constructed development mutation adapters.
+//! The default gateway uses only the inspection functionality.
 
 #[cfg(windows)]
 mod mutation;

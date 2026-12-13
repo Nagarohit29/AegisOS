@@ -362,6 +362,7 @@ pub fn verify_default_gate() -> io::Result<()> {
             expected_destination: None,
             staged_artifact_path: None,
             quarantine_path: None,
+            replacement: None,
         },
     };
     let response = broker.process(
@@ -445,6 +446,9 @@ fn validate_request_shape(request: &MutationBrokerRequest) -> Result<(), BrokerE
 }
 
 fn plan_shape_is_valid(plan: &MutationPlan) -> bool {
+    if (plan.action == FilesystemMutationAction::Replace) != plan.replacement.is_some() {
+        return false;
+    }
     match plan.action {
         FilesystemMutationAction::Create | FilesystemMutationAction::Replace => {
             plan.source_path.is_none()
@@ -843,6 +847,7 @@ mod tests {
                 expected_destination: None,
                 staged_artifact_path: None,
                 quarantine_path: None,
+                replacement: None,
             },
         };
         request.plan_digest = plan_digest(&request.plan).unwrap();
@@ -1075,6 +1080,7 @@ mod tests {
             expected_destination: None,
             staged_artifact_path: Some(staged),
             quarantine_path: None,
+            replacement: None,
         };
         WindowsMutationAdapter::new().create(&plan).unwrap();
         assert_eq!(fs::read(destination).unwrap(), b"isolated mutation");

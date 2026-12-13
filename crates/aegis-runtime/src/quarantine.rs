@@ -444,8 +444,6 @@ fn rename_payload(source: &Path, destination: &Path) -> Result<(), QuarantineErr
             name,
             Some(&source_identity),
             Some(&parent_identity),
-            None,
-            false,
         )
         .map_err(|error| match error.code {
             "destination_conflict" => QuarantineError::DestinationConflict,

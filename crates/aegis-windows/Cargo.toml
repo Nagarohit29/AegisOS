@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+experimental-txf = ["dep:sha2"]
+
 [target.'cfg(windows)'.dependencies]
+sha2 = { version = "0.10", optional = true }
 aegis-core = { path = "../aegis-core" }
 serde.workspace = true
 windows-sys = { version = "0.61.2", features = [
@@ -15,3 +19,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization"] }

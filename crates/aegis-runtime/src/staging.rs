@@ -17,6 +17,9 @@ const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub struct StagedArtifact {
     pub artifact_id: String,
     pub destination_volume_serial: u32,
+    /// The file created by staging, not just the name later used to find it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_file_index: Option<u64>,
     pub byte_length: u64,
     pub content_hash: String,
     pub source_metadata_identity: String,
@@ -146,27 +149,28 @@ impl StageStore {
         secure_path(&self.metadata_root, approving_sid, true).map_err(|_| StageError::Storage)?;
         let staging_directory = destination_parent.join(".aegisos-staging");
         fs::create_dir_all(&staging_directory).map_err(|_| StageError::Storage)?;
+        let info = fs::symlink_metadata(&staging_directory).map_err(|_| StageError::Storage)?;
+        if !info.is_dir() || is_reparse(&info) {
+            return Err(StageError::DestinationParentInvalid);
+        }
         secure_path(&staging_directory, approving_sid, true).map_err(|_| StageError::Storage)?;
 
         let artifact_id = random_hex(16).map_err(|_| StageError::Storage)?;
         let payload_path = staging_directory.join(format!("{artifact_id}.payload"));
         let source_identity_before = source_identity(&source_metadata, source_volume);
+        let mut payload = PendingPayload::create(&payload_path, approving_sid)?;
         let (byte_length, content_hash) =
-            copy_and_hash(source_path, &payload_path, self.max_artifact_bytes)?;
+            copy_and_hash(source_path, &mut payload.file, self.max_artifact_bytes)?;
         let source_after =
             fs::symlink_metadata(source_path).map_err(|_| StageError::SourceNotFound)?;
         if source_identity_before != source_identity(&source_after, source_volume) {
-            let _ = fs::remove_file(&payload_path);
             return Err(StageError::ArtifactChanged);
         }
-        secure_path(&payload_path, approving_sid, false).map_err(|_| {
-            let _ = fs::remove_file(&payload_path);
-            StageError::Storage
-        })?;
 
         let artifact = StagedArtifact {
             artifact_id: artifact_id.clone(),
             destination_volume_serial: destination_volume,
+            payload_file_index: payload_index(&payload.file, destination_volume)?,
             byte_length,
             content_hash,
             source_metadata_identity: source_identity_before,
@@ -178,10 +182,9 @@ impl StageStore {
             artifact: artifact.clone(),
             payload_path,
         };
-        if self.persist_record(&record).is_err() {
-            let _ = fs::remove_file(&record.payload_path);
-            return Err(StageError::Storage);
-        }
+        self.persist_record(&record)
+            .map_err(|_| StageError::Storage)?;
+        payload.committed = true;
         Ok(artifact)
     }
 
@@ -210,10 +213,7 @@ impl StageStore {
         if now_unix_ms() >= record.artifact.expires_at_unix_ms {
             return Err(StageError::Expired);
         }
-        let (length, hash) = hash_file(&record.payload_path).map_err(|_| StageError::Storage)?;
-        if length != record.artifact.byte_length || hash != record.artifact.content_hash {
-            return Err(StageError::ArtifactChanged);
-        }
+        verify_payload(&record)?;
         Ok(record.artifact)
     }
 
@@ -225,7 +225,7 @@ impl StageStore {
     ) -> Result<(), StageError> {
         let record = self.load_record(artifact_id)?;
         check_owner(&record.artifact, approving_sid, session_id)?;
-        fs::remove_file(&record.payload_path).map_err(|_| StageError::Storage)?;
+        discard_payload(&record)?;
         fs::remove_file(self.record_path(artifact_id)).map_err(|_| StageError::Storage)?;
         Ok(())
     }
@@ -241,10 +241,7 @@ impl StageStore {
         if now_unix_ms() >= record.artifact.expires_at_unix_ms {
             return Err(StageError::Expired);
         }
-        let (length, hash) = hash_file(&record.payload_path).map_err(|_| StageError::Storage)?;
-        if length != record.artifact.byte_length || hash != record.artifact.content_hash {
-            return Err(StageError::ArtifactChanged);
-        }
+        verify_payload(&record)?;
         Ok(record.payload_path)
     }
 
@@ -256,7 +253,7 @@ impl StageStore {
     ) -> Result<(), StageError> {
         let record = self.load_record(artifact_id)?;
         check_owner(&record.artifact, approving_sid, session_id)?;
-        // The committed rename consumed the payload. Its old name may now
+        // The committed operation consumed the payload. Its old name may now
         // belong to a different file, so only retire the staging record.
         fs::remove_file(self.record_path(artifact_id)).map_err(|_| StageError::Storage)?;
         Ok(())
@@ -278,7 +275,12 @@ impl StageStore {
                 .ok_or(StageError::Storage)?;
             let record = self.load_record(artifact_id)?;
             if record.artifact.expires_at_unix_ms <= now {
-                let _ = fs::remove_file(&record.payload_path);
+                // The transaction may have committed just before a crash.
+                // A reused name or an absent file only needs metadata retirement.
+                match discard_payload(&record) {
+                    Ok(()) | Err(StageError::ArtifactChanged | StageError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
                 fs::remove_file(path).map_err(|_| StageError::Storage)?;
                 removed += 1;
             }
@@ -389,17 +391,144 @@ fn check_owner(
     Ok(())
 }
 
+struct PendingPayload {
+    file: File,
+    committed: bool,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+impl PendingPayload {
+    fn create(path: &Path, sid: &str) -> Result<Self, StageError> {
+        #[cfg(windows)]
+        let file = create_private_payload(path, sid).map_err(|_| StageError::Storage)?;
+        #[cfg(not(windows))]
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| StageError::Storage)?;
+        let pending = Self {
+            file,
+            committed: false,
+            #[cfg(not(windows))]
+            path: path.to_owned(),
+        };
+        #[cfg(not(windows))]
+        secure_path(path, sid, false).map_err(|_| StageError::Storage)?;
+        Ok(pending)
+    }
+}
+
+impl Drop for PendingPayload {
+    fn drop(&mut self) {
+        if !self.committed {
+            #[cfg(windows)]
+            let _ = delete_open_payload(&self.file);
+            #[cfg(not(windows))]
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn payload_index(file: &File, volume: u32) -> Result<Option<u64>, StageError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let mut attrs = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The file owns a live handle and attrs is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut attrs) } == 0 {
+        return Err(StageError::Storage);
+    }
+    if attrs.dwVolumeSerialNumber != volume
+        || attrs.nNumberOfLinks != 1
+        || attrs.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(StageError::ArtifactChanged);
+    }
+    Ok(Some(
+        (u64::from(attrs.nFileIndexHigh) << 32) | u64::from(attrs.nFileIndexLow),
+    ))
+}
+
+#[cfg(not(windows))]
+fn payload_index(_file: &File, _volume: u32) -> Result<Option<u64>, StageError> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn delete_open_payload(file: &File) -> Result<(), StageError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The descriptor and type agree. The handle is the same one
+    // used to check file identity and does not permit concurrent renames.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(StageError::Storage);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn discard_payload(record: &StageRecord) -> Result<(), StageError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    let path = &record.payload_path;
+    let item = &record.artifact;
+    if item.payload_file_index.is_none()
+        || path.file_name()
+            != Some(std::ffi::OsStr::new(&format!(
+                "{}.payload",
+                item.artifact_id
+            )))
+        || path.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(".aegisos-staging"))
+    {
+        return Err(StageError::ArtifactChanged);
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StageError::NotFound,
+            _ => StageError::Storage,
+        })?;
+    if payload_index(&file, item.destination_volume_serial)? != item.payload_file_index {
+        return Err(StageError::ArtifactChanged);
+    }
+    delete_open_payload(&file)
+}
+
+#[cfg(not(windows))]
+fn discard_payload(record: &StageRecord) -> Result<(), StageError> {
+    fs::remove_file(&record.payload_path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => StageError::NotFound,
+        _ => StageError::Storage,
+    })
+}
+
 fn copy_and_hash(
     source_path: &Path,
-    payload_path: &Path,
+    payload: &mut File,
     max_bytes: u64,
 ) -> Result<(u64, String), StageError> {
     let mut source = File::open(source_path).map_err(|_| StageError::SourceNotFound)?;
-    let mut payload = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(payload_path)
-        .map_err(|_| StageError::Storage)?;
     let mut hasher = Sha256::new();
     let mut total = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
@@ -410,7 +539,6 @@ fn copy_and_hash(
         }
         total = total.saturating_add(read as u64);
         if total > max_bytes {
-            let _ = fs::remove_file(payload_path);
             return Err(StageError::ArtifactTooLarge);
         }
         payload
@@ -429,26 +557,44 @@ fn copy_and_hash(
     ))
 }
 
-pub(crate) fn hash_file(path: &Path) -> io::Result<(u64, String)> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
-        hasher.update(&buffer[..read]);
+fn verify_payload(record: &StageRecord) -> Result<(), StageError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    let file = options
+        .open(&record.payload_path)
+        .map_err(|_| StageError::Storage)?;
+    let item = &record.artifact;
+    if payload_index(&file, item.destination_volume_serial)? != item.payload_file_index {
+        return Err(StageError::ArtifactChanged);
+    }
+    let (length, hash) = hash_reader(file.take(item.byte_length.saturating_add(1)))
+        .map_err(|_| StageError::Storage)?;
+    if length != item.byte_length || hash != item.content_hash {
+        return Err(StageError::ArtifactChanged);
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    hash_reader(File::open(path)?)
+}
+
+fn hash_reader(mut file: impl Read) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let length = io::copy(&mut file, &mut hasher)?;
     Ok((
-        total,
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        length,
+        crate::approval_store::encode_hex(&hasher.finalize()),
     ))
 }
 
@@ -601,39 +747,87 @@ fn random_hex(byte_count: usize) -> io::Result<String> {
         .collect::<String>())
 }
 
+#[cfg(windows)]
+fn with_private_descriptor<T>(
+    sid: &str,
+    use_descriptor: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> io::Result<T>,
+) -> io::Result<T> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    let descriptor_text = format!("D:P(A;;FA;;;{sid})");
+    let descriptor_wide: Vec<u16> = descriptor_text.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: The input is terminated and the descriptor slot is writable.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor_wide.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let result = use_descriptor(descriptor);
+    // SAFETY: The allocation is owned here and no longer borrowed by the callback.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+#[cfg(windows)]
+fn create_private_payload(path: &Path, sid: &str) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, DELETE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    };
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Apply the private descriptor at creation, before writing the first byte.
+    with_private_descriptor(sid, |descriptor| {
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            ..Default::default()
+        };
+        // SAFETY: Both inputs are live until CreateFileW returns. A successful
+        // handle is exclusively owned by File through staging or rollback.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+                0,
+                &attrs,
+                CREATE_NEW,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
+}
+
 pub(crate) fn secure_path(path: &Path, sid: &str, directory: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW};
-
-        let descriptor_text = format!("D:P(A;;FA;;;{sid})");
-        let descriptor_wide: Vec<u16> = descriptor_text.encode_utf16().chain(Some(0)).collect();
-        let mut descriptor = std::ptr::null_mut();
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                descriptor_wide.as_ptr(),
-                1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result =
-            unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
-        unsafe {
-            LocalFree(descriptor.cast());
-        }
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
         let _ = directory;
-        Ok(())
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        with_private_descriptor(sid, |descriptor| {
+            // SAFETY: A terminated path and descriptor remain live for the call.
+            if unsafe { SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
     #[cfg(unix)]
     {
@@ -813,6 +1007,44 @@ mod tests {
         assert_eq!(store.get(id, &sid, "session-1"), Err(StageError::NotFound));
         assert_eq!(fs::read(destination).unwrap(), b"new data");
         assert_eq!(fs::read(&payload).unwrap(), b"unrelated");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_and_expiry_never_delete_a_reused_name_even_with_the_same_bytes() {
+        let root = temp_dir("reused-stage");
+        fs::create_dir_all(&root).unwrap();
+        let source = write_source(&root, "source.txt", b"same");
+        let destination = root.join("destination.txt");
+        let store = StageStore::new(root.join("metadata"), 1024, 4096).unwrap();
+        let sid = test_sid();
+        let artifact = store
+            .stage_from_path(&source, &destination, &sid, "session-1")
+            .unwrap();
+        let id = &artifact.artifact_id;
+        let payload = store.payload_path_for_test(id);
+        fs::rename(&payload, &destination).unwrap();
+        fs::write(&payload, b"same").unwrap();
+        assert_eq!(
+            store.verify_artifact(id, &sid, "session-1"),
+            Err(StageError::ArtifactChanged)
+        );
+        assert_eq!(
+            store.payload_path_for_runtime(id, &sid, "session-1"),
+            Err(StageError::ArtifactChanged)
+        );
+        assert_eq!(
+            store.cancel(id, &sid, "session-1"),
+            Err(StageError::ArtifactChanged)
+        );
+        assert_eq!(
+            store.cleanup_expired(artifact.expires_at_unix_ms).unwrap(),
+            1
+        );
+        assert_eq!(fs::read(&payload).unwrap(), b"same");
+        assert_eq!(fs::read(&destination).unwrap(), b"same");
+        assert_eq!(store.get(id, &sid, "session-1"), Err(StageError::NotFound));
         fs::remove_dir_all(root).unwrap();
     }
 

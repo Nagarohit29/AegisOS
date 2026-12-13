@@ -36,11 +36,14 @@ impl Drop for Fixture {
 struct Audit {
     events: Mutex<Vec<AuditEvent>>,
     fail_at: Option<AuditPhase>,
+    fail_completion: bool,
 }
 
 impl AuditSink for Audit {
     fn append(&self, event: &AuditEvent) -> io::Result<()> {
-        if self.fail_at == Some(event.phase) {
+        if self.fail_at == Some(event.phase)
+            || (self.fail_completion && event.outcome.as_deref() == Some("mutation_completed"))
+        {
             return Err(io::Error::other("test journal unavailable"));
         }
         self.events.lock().unwrap().push(event.clone());
@@ -400,6 +403,7 @@ fn minimal_platform_refuses_unsupported_filesystem_operations() {
         expected_destination: None,
         staged_artifact_path: None,
         quarantine_path: Some(root.join("quarantine")),
+        replacement: None,
     };
     let source = plan.source_path.as_deref().unwrap();
     let roots = std::slice::from_ref(&root);
@@ -460,95 +464,14 @@ fn mutation_failures_return_consistent_session_and_recovery_codes() {
     }
 }
 
+#[cfg(all(windows, feature = "experimental-txf"))]
+#[path = "replacement.rs"]
+mod replacement;
+
 #[cfg(windows)]
 mod windows {
     use super::*;
     use FilesystemPreviewAction::{Create, Delete, Move, Replace};
-
-    fn access_descriptor(path: &Path) -> Vec<u8> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, GetFileSecurityW};
-
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut needed = 0;
-        // SAFETY: The test owns the terminated path and the size output. The
-        // first call requests only the size of the self-relative descriptor.
-        unsafe {
-            GetFileSecurityW(
-                path.as_ptr(),
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            );
-        }
-        assert!(needed > 0 && needed <= 128 * 1024);
-        let mut descriptor = vec![0u8; needed as usize];
-        // SAFETY: The buffer remains writable for the requested byte count.
-        let ok = unsafe {
-            GetFileSecurityW(
-                path.as_ptr(),
-                DACL_SECURITY_INFORMATION,
-                descriptor.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        };
-        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
-        descriptor.truncate(needed as usize);
-        descriptor
-    }
-
-    #[test]
-    fn mutation_replacement_preserves_staged_file_and_retires_metadata() {
-        let dir = Fixture::new();
-        let source = dir.0.join("input.txt");
-        let destination = dir.0.join("original.txt");
-        fs::write(&source, b"approved").unwrap();
-        fs::write(&destination, b"existing").unwrap();
-        let sid = crate::local_control::current_process_sid().unwrap();
-        let store = StageStore::new(dir.0.join("metadata"), 1024, 4096).unwrap();
-        let staged = store
-            .stage_from_path(&source, &destination, &sid, "session")
-            .unwrap();
-        let id = &staged.artifact_id;
-        let payload = store.payload_path_for_runtime(id, &sid, "session").unwrap();
-        let original_acl = access_descriptor(&destination);
-        let staged_acl = access_descriptor(&payload);
-        let adapter = aegis_windows::WindowsMutationAdapter::new();
-        let staged_identity = adapter.inspect_path(&payload).unwrap().unwrap();
-        adapter
-            .apply(&MutationPlan {
-                action: FilesystemMutationAction::Replace,
-                approved_root: dir.0.clone(),
-                expected_source: adapter.inspect_path(&source).unwrap(),
-                expected_destination: adapter.inspect_path(&destination).unwrap(),
-                source_path: Some(source),
-                destination_path: Some(destination.clone()),
-                staged_artifact_path: Some(payload.clone()),
-                quarantine_path: None,
-            })
-            .unwrap();
-        store.complete_for_runtime(id, &sid, "session").unwrap();
-        assert_eq!(store.get(id, &sid, "session"), Err(StageError::NotFound));
-        assert!(!payload.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"approved");
-        assert_eq!(
-            adapter.inspect_path(&destination).unwrap(),
-            Some(staged_identity)
-        );
-        let final_acl = access_descriptor(&destination);
-        eprintln!(
-            "replacement_acl same_at_start={} matches_original={} matches_staged={}",
-            original_acl == staged_acl,
-            final_acl == original_acl,
-            final_acl == staged_acl
-        );
-        assert!(
-            final_acl == staged_acl,
-            "the staged file access rules changed"
-        );
-    }
 
     #[test]
     fn native_read_results_follow_the_registered_scope() {
@@ -674,6 +597,7 @@ mod windows {
             expected_destination: None,
             staged_artifact_path: None,
             quarantine_path: None,
+            replacement: None,
         };
         assert!(plan.expected_source.is_some());
         fs::write(&destination, b"existing").unwrap();
