@@ -1093,6 +1093,10 @@ impl ReadOnlyPlatform for NativeWindowsPlatform {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/dispatch.rs"]
+mod dispatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -1162,7 +1166,7 @@ mod tests {
         }
     }
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1380,7 +1384,7 @@ mod tests {
         )
     }
 
-    fn request(operation: AgentOperation) -> AgentRequest {
+    pub(super) fn request(operation: AgentOperation) -> AgentRequest {
         AgentRequest {
             api_version: aegis_protocol::API_VERSION,
             contract_version: aegis_protocol::CAPABILITY_CONTRACT_VERSION,
