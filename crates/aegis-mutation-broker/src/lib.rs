@@ -783,6 +783,10 @@ fn write_response(
 pub use aegis_audit::identity::current_process_sid;
 
 #[cfg(test)]
+#[path = "../tests/support/broker.rs"]
+mod broker_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aegis_core::FilesystemMutationAction;
@@ -792,7 +796,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn config(enabled: bool) -> BrokerConfig {
+    pub(super) fn config(enabled: bool) -> BrokerConfig {
         BrokerConfig::new(
             enabled,
             "S-1-5-21-100",
@@ -802,7 +806,7 @@ mod tests {
         .unwrap()
     }
 
-    fn test_root() -> PathBuf {
+    pub(super) fn test_root() -> PathBuf {
         #[cfg(windows)]
         {
             PathBuf::from(r"D:\AegisOS\approved")
@@ -813,7 +817,7 @@ mod tests {
         }
     }
 
-    fn request(root: PathBuf) -> MutationBrokerRequest {
+    pub(super) fn request(root: PathBuf) -> MutationBrokerRequest {
         let mut request = MutationBrokerRequest {
             version: PROTOCOL_VERSION,
             request_id: "request-1".into(),
