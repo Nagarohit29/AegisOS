@@ -1,7 +1,12 @@
+param([switch]$MeasureLatency)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $gatewayExe = Join-Path $repoRoot "target\release\aegis-agentd.exe"
+if ($MeasureLatency) {
+    $gatewayExe = Join-Path $repoRoot "target\diagnostic\release\aegis-agentd.exe"
+}
 $cliExe = Join-Path $repoRoot "target\release\aegisctl.exe"
 $smokeScript = Join-Path $PSScriptRoot "smoke_local_api.py"
 $pythonCommand = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -29,7 +34,8 @@ try {
 
     $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList "--port $port" -PassThru -WindowStyle Hidden -RedirectStandardOutput $gatewayLog -RedirectStandardError $gatewayErrorLog
     Wait-AegisTestGateway $gatewayProcess $port
-    Invoke-AegisTestSmoke $gatewayProcess $port $python $smokeScript
+    $timingLog = if ($MeasureLatency) { $gatewayLog } else { $null }
+    Invoke-AegisTestSmoke $gatewayProcess $port $python $smokeScript -TimingLog $timingLog
 
     Write-Host "Installed Windows service + gateway smoke test passed."
 }

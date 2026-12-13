@@ -13,7 +13,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 from gateway_test_support import (
-    GATEWAY_HOST, GATEWAY_PORT, isolated_store, request, require_plain_path, test_agents,
+    GATEWAY_HOST, GATEWAY_PORT, isolated_store, measured_response, request, require_plain_path, test_agents,
 )
 
 
@@ -43,20 +43,16 @@ def check_redirected_enrollment():
 def check_session_refusal(headers, expected_status, expected_code):
     """Keep credentials on loopback and never print response data on failure."""
     connection = HTTPConnection(GATEWAY_HOST, GATEWAY_PORT, timeout=3)
-    try:
-        path = "/v1/approval-session?plan_hash=" + "a" * 64
-        connection.request("GET", path, headers=headers)
-        with connection.getresponse() as response:
-            assert response.status == expected_status, "unexpected session lookup status"
-            assert response.getheader("Cache-Control") == "no-store"
-            body = response.read(4097)
-            assert len(body) <= 4096, "oversized session denial"
-            payload = json.loads(body)
-            assert payload["error"]["code"] == expected_code
-            assert "data" not in payload
-            assert not re.search(rb"session_id|secret|[0-9a-f]{64}", body, re.I)
-    finally:
-        connection.close()
+    path = "/v1/approval-session?plan_hash=" + "a" * 64
+    with measured_response(connection, "GET", path, headers) as response:
+        assert response.status == expected_status, "unexpected session lookup status"
+        assert response.getheader("Cache-Control") == "no-store"
+        body = response.read(4097)
+        assert len(body) <= 4096, "oversized session denial"
+        payload = json.loads(body)
+        assert payload["error"]["code"] == expected_code
+        assert "data" not in payload
+        assert not re.search(rb"session_id|secret|[0-9a-f]{64}", body, re.I)
 
 
 def raw_http_status(request_bytes):

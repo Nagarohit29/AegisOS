@@ -1,4 +1,8 @@
-param([switch]$ConcurrencySweep, [switch]$MeasureLatency)
+param(
+    [switch]$ConcurrencySweep,
+    [switch]$MeasureLatency,
+    [ValidateSet(3, 10, 60)][int]$Minutes = 3
+)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
@@ -9,15 +13,18 @@ $soakScript = Join-Path $PSScriptRoot "soak_local_api.py"
 $pythonCommand = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $python = if ($pythonCommand) { $pythonCommand.Source } else { Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe" }
 $port = 37652
-$minutes = 3
 $requestsPerAgent = 45
 $burstArguments = ""
+if ($ConcurrencySweep -and $PSBoundParameters.ContainsKey('Minutes')) {
+    throw 'The concurrency sweep has its own six-minute schedule.'
+}
+$durationMinutes = $Minutes
 if ($ConcurrencySweep) {
-    $minutes = 6
+    $durationMinutes = 6
     $requestsPerAgent = 55
     $burstArguments = " --burst-sizes 1 5 10 10 5 1"
 }
-$expectedRequests = 10 * $minutes * $requestsPerAgent
+$expectedRequests = 10 * $durationMinutes * $requestsPerAgent
 $testRoot = $null
 $originalLocalAppData = $env:LOCALAPPDATA
 $brokerProcess = $null
@@ -49,8 +56,8 @@ try {
     $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList "--port $port" -PassThru -WindowStyle Hidden -RedirectStandardOutput $gatewayLog -RedirectStandardError $gatewayErrorLog
     Wait-AegisTestGateway $gatewayProcess $port
     Assert-GatewayTestListener $gatewayProcess $port
-    $pythonArguments = '-E -s -B "{0}" --duration-seconds {1} --requests-per-agent-per-minute {2} --workers 16{3}' -f $soakScript, ($minutes * 60), $requestsPerAgent, $burstArguments
-    $soakProcess = Invoke-AegisTestClient {
+    $pythonArguments = '-E -s -B "{0}" --duration-seconds {1} --requests-per-agent-per-minute {2} --workers 16{3}' -f $soakScript, ($durationMinutes * 60), $requestsPerAgent, $burstArguments
+    $soakProcess = Invoke-AegisTestClient -MeasureLatency:$MeasureLatency -Launch {
         Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
     }
 
@@ -84,9 +91,9 @@ try {
     # original client and archive checks as the authority on success.
     $timingExit = 0
     if ($MeasureLatency) {
-        Get-Content -LiteralPath $brokerLog, $gatewayLog |
-            Where-Object { $_ -cmatch '^soak_(store|pipe|route)_us=' } |
-            & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") $expectedRequests
+        Get-Content -LiteralPath $brokerLog, $gatewayLog, $soakLog |
+            Where-Object { $_ -cmatch '^(soak_(store|pipe|route)|gateway_(client|connection))_us=' } |
+            & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") --with-connections $expectedRequests
         $timingExit = $LASTEXITCODE
     }
     Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
@@ -99,8 +106,8 @@ try {
     $verification | ForEach-Object { Write-Host $_ }
 
     Show-AegisTestResources $resourceSamples.ToArray() $resourceCsv
-    Get-Content -LiteralPath $soakLog
-    Write-Host "AegisOS $minutes-minute broker/gateway soak passed."
+    Get-Content -LiteralPath $soakLog | Where-Object { $_ -cnotmatch '^gateway_client_us=' }
+    Write-Host "AegisOS $durationMinutes-minute broker/gateway soak passed."
 }
 finally {
     if ($soakProcess -and -not $soakProcess.HasExited) { Stop-Process -InputObject $soakProcess -Force -ErrorAction SilentlyContinue }

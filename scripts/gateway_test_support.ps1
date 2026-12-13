@@ -93,35 +93,60 @@ function Wait-AegisTestAuditPipe {
 # Windows can expand an 8.3 TEMP alias when creating the test root. Give
 # Python the same parent, without deriving its trust boundary from LOCALAPPDATA.
 function Invoke-AegisTestClient {
-    param([Parameter(Mandatory=$true)][scriptblock]$Launch)
+    param([Parameter(Mandatory=$true)][scriptblock]$Launch, [switch]$MeasureLatency)
     $previousTemp = $env:TMPDIR
+    $previousTiming = $env:AEGIS_TEST_TIMINGS
     try {
+        # Recovery uses a strict stdout handshake. The environment must not
+        # accidentally enable per-request diagnostics in unrelated runs.
+        $env:AEGIS_TEST_TIMINGS = if ($MeasureLatency) { '1' } else { $null }
         $env:TMPDIR = [IO.Path]::GetTempPath()
         & $Launch
     }
     finally {
         $env:TMPDIR = $previousTemp
+        $env:AEGIS_TEST_TIMINGS = $previousTiming
     }
 }
 
 function Invoke-AegisTestSmoke {
-    param([System.Diagnostics.Process]$Gateway, [int]$Port, [string]$Python, [string]$SmokeScript)
+    param([System.Diagnostics.Process]$Gateway, [int]$Port, [string]$Python,
+        [string]$SmokeScript, [string]$TimingLog)
     $rounds = @(
         @("--check-connection-timeout", "--load-requests", "10", "--load-workers", "4"),
         @("--expect-process-list", "--load-requests", "50", "--load-workers", "16")
     )
-    foreach ($round in $rounds) {
-        Assert-GatewayTestListener $Gateway $Port
-        Invoke-AegisTestClient {
-            & $Python -E -s -B $SmokeScript --expected-system-status 200 @round
-            if ($LASTEXITCODE -ne 0) { throw "Live Windows gateway smoke test failed." }
+    $timings = [Collections.Generic.List[string]]::new()
+    $measure = -not [string]::IsNullOrEmpty($TimingLog)
+    try {
+        foreach ($round in $rounds) {
+            Assert-GatewayTestListener $Gateway $Port
+            Invoke-AegisTestClient -MeasureLatency:$measure -Launch {
+                & $Python -E -s -B $SmokeScript --expected-system-status 200 @round |
+                    ForEach-Object {
+                        if ($measure -and $_ -cmatch '^gateway_client_us=') { $timings.Add($_) }
+                        else { Write-Host $_ }
+                    }
+                if ($LASTEXITCODE -ne 0) { throw "Live Windows gateway smoke test failed." }
+            }
         }
     }
+    finally {
+        if ($measure) {
+            # Diagnose a partial failure without masking the original assertion.
+            Get-Content -LiteralPath $TimingLog |
+                Where-Object { $_ -cmatch '^gateway_connection_us=' } |
+                ForEach-Object { $timings.Add($_) }
+            $timings | & $Python -I -B (Join-Path $PSScriptRoot 'soak_timings.py') --connections
+            $timingExit = $LASTEXITCODE
+        }
+    }
+    if ($measure -and $timingExit -ne 0) { throw 'Smoke timing data incomplete.' }
 }
 
 function Get-AegisSoakCount {
     param($Records)
-    if ($Records.Count -eq 1 -and $Records[0].Groups[1].Value.Length -le 4) {
+    if ($Records.Count -eq 1 -and $Records[0].Groups[1].Value.Length -le 5) {
         return $Records[0].Groups[1].Value
     }
     return 'unknown'
@@ -178,6 +203,8 @@ function New-AegisResourceSample {
         GatewayWorkingSetMB = [math]::Round($gatewayStat.WorkingSet64 / 1MB, 2)
         BrokerPrivateMB = [math]::Round($brokerStat.PrivateMemorySize64 / 1MB, 2)
         GatewayPrivateMB = [math]::Round($gatewayStat.PrivateMemorySize64 / 1MB, 2)
+        BrokerHandles = $brokerStat.HandleCount
+        GatewayHandles = $gatewayStat.HandleCount
         BrokerThreads = $brokerStat.Threads.Count
         GatewayThreads = $gatewayStat.Threads.Count
     }
@@ -191,6 +218,10 @@ function Show-AegisTestResources {
     Write-Host ("resource_samples={0}" -f $Samples.Count)
     Write-Host ("broker_peak_working_set_mb={0}" -f (($Samples.BrokerWorkingSetMB | Measure-Object -Maximum).Maximum))
     Write-Host ("gateway_peak_working_set_mb={0}" -f (($Samples.GatewayWorkingSetMB | Measure-Object -Maximum).Maximum))
+    Write-Host ("broker_peak_private_mb={0}" -f (($Samples.BrokerPrivateMB | Measure-Object -Maximum).Maximum))
+    Write-Host ("gateway_peak_private_mb={0}" -f (($Samples.GatewayPrivateMB | Measure-Object -Maximum).Maximum))
+    Write-Host ("broker_peak_handles={0}" -f (($Samples.BrokerHandles | Measure-Object -Maximum).Maximum))
+    Write-Host ("gateway_peak_handles={0}" -f (($Samples.GatewayHandles | Measure-Object -Maximum).Maximum))
     Write-Host ("combined_cpu_seconds={0:N2}" -f $cpuDelta)
     Write-Host ("resource_csv={0}" -f $CsvPath)
 }

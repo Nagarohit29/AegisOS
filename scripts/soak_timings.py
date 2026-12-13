@@ -1,11 +1,13 @@
 """Summarize numeric timings from the isolated Windows soak, never raw logs."""
 
 import sys
+from collections import Counter
 
 
 def samples(stream):
-    stores, pipes, routes = [], [], []
-    groups = {b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2)}
+    stores, pipes, routes, clients, connections = [], [], [], [], []
+    groups = {b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
+              b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
     for line in stream:
         marker, _, values = line.rstrip(b"\r\n").partition(b"=")
         if marker not in groups:
@@ -15,7 +17,7 @@ def samples(stream):
         if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
             raise ValueError("invalid timing record")
         rows.append(tuple(map(int, fields)))
-    return stores, pipes, routes
+    return stores, pipes, routes, clients, connections
 
 
 def report(stage, values):
@@ -30,8 +32,62 @@ def request_totals(rows):
     return [sum(a) + sum(b) for a, b in zip(rows[::2], rows[1::2], strict=True)]
 
 
-def summarize(stream, expected):
-    stores, pipes, routes = samples(stream)
+def connection_summary(clients, connections):
+    # The port is local to one TCP connection. Long runs may reuse a port.
+    # Never pair ambiguous samples or print the port, request or exception.
+    reasons = ("complete", "no_request", "deadline", "incomplete", "parse",
+               "closed", "disconnect", "other")
+    phases = ("complete", "connect", "send", "headers", "body")
+    if any(port > 65535 or status > 599 or reason >= len(reasons) or queued + route > total
+           for port, total, queued, route, status, reason in connections):
+        raise ValueError("invalid connection metrics")
+    if any(port > 65535 or status > 599 or phase >= len(phases)
+           or max(connect, sent, received) > total
+           for port, connect, sent, received, total, status, phase in clients):
+        raise ValueError("invalid client metrics")
+    exits = Counter(reasons[row[-1]] for row in connections)
+    outcomes = Counter(phases[row[-1]] for row in clients)
+    for label, counts in (("gateway_exit", exits), ("client_phase", outcomes)):
+        for stage, count in sorted(counts.items()):
+            print(f"{label}={stage} samples={count}")
+    report("gateway_to_route", (row[2] for row in connections if row[4]))
+    report("gateway_route", (row[3] for row in connections if row[4]))
+    report("client_connect", (row[1] for row in clients if row[1]))
+    report("client_total", (row[4] for row in clients))
+
+    server_counts = Counter(row[0] for row in connections)
+    client_counts = Counter(row[0] for row in clients)
+    unique = {row[0]: row for row in connections
+              if server_counts[row[0]] == client_counts[row[0]] == 1}
+    matched = [row for row in clients if row[0] in unique]
+    print(f"connection_pairs={len(matched)} unmatched_clients={len(clients) - len(matched)}")
+    # Correlate one request at a time. The client clock and server clock
+    # have independent origins, so compare durations only.
+    slow = sorted(matched, key=lambda row: (row[-1] != 0, row[4]), reverse=True)
+    for port, connect, sent, received, total, status, phase in slow[:3]:
+        _, server, queued, route, reply, reason = unique[port]
+        print(f"client_phase={phases[phase]} exit={reasons[reason]} "
+              f"client_status={status} gateway_status={reply} total_us={total} "
+              f"connected_us={connect} sent_us={sent} received_us={received} "
+              f"gateway_us={server} before_route_us={queued} route_us={route}")
+    # A readiness probe and the intentional timeout have no measured HTTP
+    # client. Every measured response still needs a corresponding completion.
+    # Compare counts for reused ports without claiming an exact timing pair.
+    replies = Counter((row[0], row[4]) for row in connections if row[-1] == 0)
+    expected = Counter((row[0], row[5]) for row in clients)
+    return (bool(clients) and all(row[0] and row[5] >= 100 and not row[-1] for row in clients)
+            and all(replies[key] >= count for key, count in expected.items()))
+
+
+def summarize(stream, expected, *, require_connections=False):
+    stores, pipes, routes, clients, connections = samples(stream)
+    valid = True
+    if require_connections or clients or connections:
+        valid = connection_summary(clients, connections)
+        # The listener readiness probe may close with no HTTP request.
+        valid = valid and len(clients) == expected and all(row[5] == 200 for row in clients)
+        valid = valid and sum(row[-1] == 0 and row[4] == 200 for row in connections) == expected
+        valid = valid and all(row[-1] in (0, 1) for row in connections)
     for rows, names in (
         (stores, ("prepare", "intent", "record", "commit")),
         (pipes, ("connect", "exchange")),
@@ -58,13 +114,19 @@ def summarize(stream, expected):
     print(f"slowest_dispatch_ms={routes[index][1] / 1000:.3f} "
           f"pipe_including_store_ms={pipe_totals[index] / 1000:.3f} "
           f"store_ms={store_totals[index] / 1000:.3f}")
-    return True
+    return valid
 
 
 def main(args, stream):
     try:
-        (expected,) = args
-        complete = summarize(stream, int(expected))
+        if args == ["--connections"]:
+            *_, clients, connections = samples(stream)
+            complete = connection_summary(clients, connections)
+        elif len(args) == 2 and args[0] == "--with-connections":
+            complete = summarize(stream, int(args[1]), require_connections=True)
+        else:
+            (expected,) = args
+            complete = summarize(stream, int(expected))
     except (OSError, ValueError):
         complete = False
     if complete:

@@ -2,6 +2,16 @@
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 
+$priorTiming = $env:AEGIS_TEST_TIMINGS
+try {
+    $env:AEGIS_TEST_TIMINGS = 'previous'
+    $enabled = Invoke-AegisTestClient -MeasureLatency -Launch { $env:AEGIS_TEST_TIMINGS }
+    if ($enabled -ne '1' -or $env:AEGIS_TEST_TIMINGS -ne 'previous') { throw 'Timing setting leaked.' }
+    Invoke-AegisTestClient { if ($env:AEGIS_TEST_TIMINGS) { throw 'Unexpected handshake output.' } }
+    if ($env:AEGIS_TEST_TIMINGS -ne 'previous') { throw 'Missing previous timing setting.' }
+}
+finally { $env:AEGIS_TEST_TIMINGS = $priorTiming }
+
 # Python normally prefers TMPDIR, while Windows may expand a short TMP path.
 # Exercise the actual child and ensure even an exception restores the parent.
 $savedTemp = $env:TMPDIR
@@ -76,6 +86,8 @@ foreach ($case in $diagnostics) {
 $verified = 'audit_archive_verified=true'
 Assert-AegisSoakArchive @($verified, 'committed_sequence=2700', 'active_segment=3') 1350
 Assert-AegisSoakArchive @($verified, 'committed_sequence=6600', 'active_segment=7') 3300
+Assert-AegisSoakArchive @($verified, 'committed_sequence=54000', 'active_segment=53') 27000
+Assert-AegisSoakResult 0 0 "requests_completed=27000`nrequests_failed=0" 27000
 $archiveCases = @(
     @($verified, 'committed_sequence=2699'),
     @($verified, 'committed_sequence=2701'),
@@ -93,18 +105,26 @@ foreach ($archive in $archiveCases) {
     throw "Invalid soak archive accepted."
 }
 
-# Read the duration validator without invoking the installed-service runner.
+# Inspect parameters without invoking either live test runner.
+$isolated = Get-Command (Join-Path $PSScriptRoot 'soak_windows_stack.ps1')
+$allowed = @($isolated.Parameters['Minutes'].Attributes |
+    Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] })
+if ($allowed.Count -ne 1 -or ($allowed[0].ValidValues -join ',') -ne '3,10,60') {
+    throw 'Unexpected isolated soak duration validation.'
+}
+# The installed-service runner keeps its shorter limit.
 $runner = Get-Command (Join-Path $PSScriptRoot 'soak_installed_broker.ps1')
 $validator = @($runner.Parameters['DurationSeconds'].Attributes |
     Where-Object { $_ -is [System.Management.Automation.ValidateScriptAttribute] })
 if ($validator.Count -ne 1) { throw "Missing soak duration validator." }
 $accepted = @(60, 61, 119, 180, 600 | Where-Object $validator[0].ScriptBlock)
 if (($accepted -join ',') -ne '60,180,600') { throw "Unexpected soak duration validation." }
-$broker = [pscustomobject]@{ WorkingSet64 = 8MB; PrivateMemorySize64 = 3MB; Threads = @(1, 2) }
-$gateway = [pscustomobject]@{ WorkingSet64 = 9MB; PrivateMemorySize64 = 6MB; Threads = @(1) }
+$broker = [pscustomobject]@{ WorkingSet64 = 8MB; PrivateMemorySize64 = 3MB; Threads = @(1, 2); HandleCount = 19 }
+$gateway = [pscustomobject]@{ WorkingSet64 = 9MB; PrivateMemorySize64 = 6MB; Threads = @(1); HandleCount = 24 }
 $sample = New-AegisResourceSample ([Diagnostics.Stopwatch]::new()) $broker $gateway 1.25 3.75
 if ($sample.BrokerWorkingSetMB -ne 8 -or $sample.GatewayWorkingSetMB -ne 9 -or
     $sample.BrokerPrivateMB -ne 3 -or $sample.GatewayPrivateMB -ne 6 -or
+    $sample.BrokerHandles -ne 19 -or $sample.GatewayHandles -ne 24 -or
     $sample.BrokerThreads -ne 2 -or $sample.GatewayThreads -ne 1 -or
     $sample.BrokerCpuSeconds -ne 1.25 -or $sample.GatewayCpuSeconds -ne 3.75) {
     throw "Incorrect soak resource accounting."

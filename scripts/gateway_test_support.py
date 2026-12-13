@@ -7,6 +7,8 @@ import re
 import secrets
 import stat
 import tempfile
+import time
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -71,14 +73,39 @@ def test_agents(count, *, process_list=False):
     return agents
 
 
+@contextmanager
+def measured_response(connection, method, path, headers, body=None):
+    """Emit bounded numeric diagnostics on failure or during explicit timing runs."""
+    start = time.monotonic_ns()
+    phase = 1  # connecting
+    port = connected = sent = received = status = 0
+    try:
+        connection.connect()
+        connected = time.monotonic_ns()
+        port = connection.sock.getsockname()[1]
+        phase = 2  # sending
+        connection.request(method, path, body, headers)
+        sent = time.monotonic_ns()
+        phase = 3  # waiting for response headers
+        with connection.getresponse() as response:
+            received = time.monotonic_ns()
+            status = response.status
+            phase = 4  # reading and checking body
+            yield response
+        phase = 0
+    finally:
+        connection.close()
+        if (phase or os.environ.get("AEGIS_TEST_TIMINGS") == "1") and type(port) is int:
+            def elapsed(at):
+                return max(0, at - start) // 1000
+            print(f"gateway_client_us={port} {elapsed(connected)} {elapsed(sent)} "
+                  f"{elapsed(received)} {elapsed(time.monotonic_ns())} {status} {phase}", flush=True)
+
+
 def request(body, headers, timeout=3):
     """Connect directly to loopback without proxy discovery or redirect handling."""
     connection = HTTPConnection(GATEWAY_HOST, GATEWAY_PORT, timeout=timeout)
-    try:
-        connection.request("POST", "/v1/operations", body.encode("utf-8"), headers)
-        with connection.getresponse() as response:
-            if 300 <= response.status < 400:
-                raise RuntimeError("unexpected gateway redirect")
-            return response.status, json.loads(response.read().decode("utf-8"))
-    finally:
-        connection.close()
+    with measured_response(connection, "POST", "/v1/operations", headers, body.encode("utf-8")) as response:
+        if 300 <= response.status < 400:
+            raise RuntimeError("unexpected gateway redirect")
+        return response.status, json.loads(response.read().decode("utf-8"))

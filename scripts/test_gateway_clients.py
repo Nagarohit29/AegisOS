@@ -137,6 +137,17 @@ class GatewayClients(unittest.TestCase):
             connect.assert_called_once_with("127.0.0.1", 37652, timeout=3)
             connect.return_value.close.assert_called_once()
 
+    def test_failed_request_marks_phase_without_logging_headers_or_body(self):
+        output = io.StringIO()
+        with patch.object(support, "HTTPConnection") as factory, contextlib.redirect_stdout(output):
+            connection = factory.return_value
+            connection.sock.getsockname.return_value = ("127.0.0.1", 52000)
+            connection.getresponse.side_effect = TimeoutError("private timeout")
+            with self.assertRaises(TimeoutError):
+                support.request("private body", {"Authorization": "private token"})
+        self.assertRegex(output.getvalue(), r"^gateway_client_us=52000 [0-9]+ [0-9]+ 0 [0-9]+ 0 3\n$")
+        connection.close.assert_called_once()
+
     def test_cli_is_the_repository_release_binary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -258,7 +269,7 @@ class SoakClient(unittest.TestCase):
         self.assertNotIn("fixture-", summary)
 
     def test_invalid_limits_rejected_before_agent_creation(self):
-        for flag, value in (("--duration-seconds", "61"), ("--workers", "65"),
+        for flag, value in (("--duration-seconds", "61"), ("--duration-seconds", "3660"), ("--workers", "65"),
                             ("--requests-per-agent-per-minute", "56")):
             with self.subTest(flag=flag), patch("sys.argv", ["soak", flag, value]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
@@ -293,6 +304,46 @@ class SoakTimings(unittest.TestCase):
         self.assertIn("soak_timing=store_per_request samples=2 p50_ms=16.000", report)
         self.assertIn("slowest_dispatch_ms=50.000 pipe_including_store_ms=4.000 store_ms=2.000", report)
         self.assertNotIn("private", report)
+
+    def test_connection_report_checks_both_sides_and_preserves_partial_failures(self):
+        client = b"gateway_client_us=1234 200 300 8600 8750 200 0\n"
+        gateway = b"gateway_connection_us=1234 8160 80 8000 200 0\n"
+        args = ["--with-connections", "1"]
+        stream = self.broker + self.gateway + client + gateway
+        self.assertEqual(timings.main(args, io.BytesIO(stream)), 0)
+        self.assertIn("connection_pairs=1 unmatched_clients=0", self.output.getvalue())
+        self.assertEqual(timings.main(args, io.BytesIO(self.broker + self.gateway)), 1)
+        failure = b"gateway_client_us=1234 200 300 0 3000300 0 3\n"
+        denied = b"gateway_connection_us=1234 600 80 400 401 0\n"
+        self.assertEqual(timings.main(["--connections"], io.BytesIO(failure + denied)), 1)
+        self.assertIn("client_phase=headers exit=complete client_status=0 gateway_status=401",
+                      self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_reused_ports_are_never_correlated_by_guessing(self):
+        rows = (b"gateway_client_us=5632 1 2 30 32 200 0\n"
+                b"gateway_connection_us=5632 27 1 22 200 0\n") * 2
+        self.assertEqual(timings.main(["--connections"], io.BytesIO(rows)), 0)
+        self.assertIn("connection_pairs=0 unmatched_clients=2", self.output.getvalue())
+        self.assertNotIn("total_us=", self.output.getvalue())
+
+    def test_inconsistent_connections_do_not_count_as_success(self):
+        client = b"gateway_client_us=1234 1 2 3 4 401 0\n"
+        valid = b"gateway_connection_us=1234 4 1 2 401 0\n"
+        for gateway in (valid.replace(b"1234", b"1235"), valid.replace(b"401", b"200"),
+                        valid.replace(b"401 0", b"401 6")):
+            self.assertEqual(timings.main(["--connections"], io.BytesIO(client + gateway)), 1)
+        self.assertEqual(timings.main(["--connections"], io.BytesIO(client * 2 + valid)), 1)
+        self.assertEqual(timings.main(["--connections"], io.BytesIO(client + valid)), 0)
+
+    def test_rejects_invalid_connection_telemetry(self):
+        for invalid in (b"gateway_client_us=99999 1 2 3 4 200 0",
+                        b"gateway_client_us=123 1 2 3 4 200 5",
+                        b"gateway_connection_us=123 4 3 2 200 0",
+                        b"gateway_connection_us=123 4 1 1 200 8",
+                        b"gateway_connection_us=private"):
+            self.assertEqual(timings.main(["--connections"], io.BytesIO(invalid)), 1)
+        self.assertNotIn("private", self.output.getvalue())
 
     def test_rejects_missing_extra_and_malformed_timings_without_log_contents(self):
         for expected in (0, 2):

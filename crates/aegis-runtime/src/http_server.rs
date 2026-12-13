@@ -19,7 +19,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
 use tokio::task::JoinSet;
 use tokio::time::timeout_at;
@@ -76,7 +76,7 @@ async fn serve_connections<A: AuditSink + 'static>(
     listener: TcpListener,
     store_directory: std::path::PathBuf,
     gateway_session: GatewaySession,
-    make_audit: impl Fn() -> A + Clone + Send + 'static,
+    make_audit: impl Fn() -> A + Clone + Send + Sync + 'static,
 ) -> io::Result<()> {
     let port = listener.local_addr()?.port();
     let rate_limiter = Arc::new(Mutex::new(RateLimiter::default()));
@@ -91,7 +91,9 @@ async fn serve_connections<A: AuditSink + 'static>(
                 .transpose()
                 .map_err(io::Error::other)?;
         }
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _peer) = listener.accept().await?;
+        #[cfg(feature = "soak-timings")]
+        let metrics = ConnectionMetrics::new(_peer.port());
         let deadline = Instant::now() + CONNECTION_TIMEOUT;
         stream.set_nodelay(true)?;
 
@@ -99,14 +101,21 @@ async fn serve_connections<A: AuditSink + 'static>(
         let gateway_session = gateway_session.clone();
         let rate_limiter = Arc::clone(&rate_limiter);
         let make_audit = make_audit.clone();
-        let service = service_fn(move |request| {
-            let store_directory = store_directory.clone();
-            let gateway_session = gateway_session.clone();
-            let rate_limiter = Arc::clone(&rate_limiter);
-            let audit = make_audit();
-            async move {
-                Ok::<_, Infallible>(
-                    route_request(
+        connections.spawn(async move {
+            let drain = std::sync::atomic::AtomicBool::new(false);
+            let service = service_fn(|request: Request<hyper::body::Incoming>| {
+                let store_directory = store_directory.clone();
+                let gateway_session = gateway_session.clone();
+                let rate_limiter = Arc::clone(&rate_limiter);
+                let audit = make_audit();
+                let drain = &drain;
+                #[cfg(feature = "soak-timings")]
+                let metrics = &metrics;
+                async move {
+                    #[cfg(feature = "soak-timings")]
+                    let start = Instant::now();
+                    let has_body = !request.body().is_end_stream();
+                    let reply = route_request(
                         request,
                         port,
                         &store_directory,
@@ -115,22 +124,121 @@ async fn serve_connections<A: AuditSink + 'static>(
                         &rate_limiter,
                         deadline,
                     )
-                    .await,
-                )
+                    .await;
+                    #[cfg(feature = "soak-timings")]
+                    metrics.record(start, reply.status());
+                    if has_body && reply.status().is_client_error() {
+                        drain.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok::<_, Infallible>(reply)
+                }
+            });
+
+            let io = TokioIo::new(&mut stream);
+            let connection = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(MAX_HEADER_BUFFER_BYTES)
+                .serve_connection(io, service);
+
+            let result = timeout_at(deadline.into(), connection).await;
+            if matches!(result, Ok(Ok(()))) && drain.load(std::sync::atomic::Ordering::Relaxed) {
+                finish_denial(&stream, deadline).await;
             }
-        });
-
-        let io = TokioIo::new(stream);
-        let connection = hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
-            .max_buf_size(MAX_HEADER_BUFFER_BYTES)
-            .serve_connection(io, service);
-
-        connections.spawn(async move {
-            // A disconnect or a timeout only closes this connection.
-            let _ = timeout_at(deadline.into(), connection).await;
+            #[cfg(feature = "soak-timings")]
+            metrics.finish(result);
         });
     }
+}
+
+// Hyper has flushed the denial and shut down the write side. On Windows,
+// dropping the socket while a delayed body is arriving can reset the connection
+// and erase that reply (RFC 9112 section 9.6). Discard only bounded bytes;
+// never parse a second request or extend the original connection deadline.
+async fn finish_denial(stream: &TcpStream, deadline: Instant) {
+    let end = deadline.min(Instant::now() + Duration::from_millis(200));
+    let mut remaining = MAX_BODY_BYTES;
+    let mut buffer = [0u8; 1024];
+    while remaining > 0 && Instant::now() < end {
+        if !matches!(timeout_at(end.into(), stream.readable()).await, Ok(Ok(()))) {
+            break;
+        }
+        let count = remaining.min(buffer.len());
+        match stream.try_read(&mut buffer[..count]) {
+            Ok(0) => break,
+            Ok(n) => remaining -= n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+// Only built into the opt-in diagnostic binary. Use the ephemeral loopback
+// port to match client samples. Never serialize request content or error text.
+#[cfg(feature = "soak-timings")]
+struct ConnectionMetrics {
+    peer: u16,
+    accepted: Instant,
+    route: std::sync::OnceLock<(Duration, Duration, u16)>,
+}
+
+#[cfg(feature = "soak-timings")]
+impl ConnectionMetrics {
+    fn new(peer: u16) -> Self {
+        Self {
+            peer,
+            accepted: Instant::now(),
+            route: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn record(&self, start: Instant, status: StatusCode) {
+        let _ = self.route.set((
+            start.duration_since(self.accepted),
+            start.elapsed(),
+            status.as_u16(),
+        ));
+    }
+
+    fn finish(&self, result: Result<Result<(), hyper::Error>, tokio::time::error::Elapsed>) {
+        use std::io::Write;
+        let (queued, route, status) = self.route.get().copied().unwrap_or_default();
+        let reason = match result {
+            Ok(Ok(())) if status == 0 => 1, // peer closed without a request
+            Ok(Ok(())) => 0,
+            Err(_) => 2, // gateway deadline
+            Ok(Err(e)) if e.is_incomplete_message() => 3,
+            Ok(Err(e)) if e.is_parse() => 4,
+            Ok(Err(e)) if e.is_closed() || e.is_canceled() => 5,
+            Ok(Err(e)) if is_peer_disconnect(&e) => 6,
+            Ok(Err(_)) => 7,
+        };
+        let _ = writeln!(
+            io::stdout(),
+            "gateway_connection_us={} {} {} {} {} {}",
+            self.peer,
+            self.accepted.elapsed().as_micros(),
+            queued.as_micros(),
+            route.as_micros(),
+            status,
+            reason
+        );
+    }
+}
+
+#[cfg(feature = "soak-timings")]
+fn is_peer_disconnect(mut error: &dyn std::error::Error) -> bool {
+    while let Some(source) = error.source() {
+        if let Some(e) = source.downcast_ref::<io::Error>() {
+            return matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            );
+        }
+        error = source;
+    }
+    false
 }
 
 async fn route_request<B>(

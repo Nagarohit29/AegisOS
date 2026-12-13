@@ -189,6 +189,39 @@ fn send_remainder(mut stream: TcpStream, bytes: &[u8]) -> AgentResponse {
 }
 
 #[test]
+fn denial_survives_a_late_request_body_without_dispatching_it() {
+    with_listener(|gateway, addr| {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        // No credentials. Wait for a response byte before sending the
+        // independently framed body. Denial must not wait for the body.
+        write!(
+            stream,
+            "POST {OPERATIONS} HTTP/1.1\r\nHost: {addr}\r\n\
+            Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            INFO.len()
+        )
+        .unwrap();
+        let mut first = [0u8; 1];
+        assert_eq!(stream.peek(&mut first).unwrap(), 1);
+        assert_eq!(first, [b'H']);
+        // Simulate a delayed TCP segment while the response remains unread.
+        std::thread::sleep(Duration::from_millis(10));
+        stream.write_all(INFO.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 "));
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let reply: AgentResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(reply.error.unwrap().code, "unauthorized");
+        assert!(reply.data.is_none());
+        assert!(gateway.audit.events.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
 fn fragmented_reads_survive_a_peer_disconnect_at_every_body_boundary() {
     // Two admissions per split. Use a fresh fixture before reaching the rate limit.
     let batch = usize::from(MAX_REQUESTS_PER_WINDOW) / 2;

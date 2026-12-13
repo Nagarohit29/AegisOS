@@ -56,8 +56,8 @@ def main():
                         help="One synchronized group size per minute (default: evenly spaced)")
     args = parser.parse_args()
 
-    if args.duration_seconds < 60 or args.duration_seconds > 600 or args.duration_seconds % 60:
-        parser.error("--duration-seconds must be a multiple of 60 between 60 and 600")
+    if args.duration_seconds < 60 or args.duration_seconds > 3600 or args.duration_seconds % 60:
+        parser.error("--duration-seconds must be a multiple of 60 between 60 and 3600")
     if not 1 <= args.requests_per_agent_per_minute <= 55:
         parser.error("--requests-per-agent-per-minute must be between 1 and 55")
     if not 1 <= args.workers <= 64:
@@ -147,6 +147,7 @@ def report_summary(args, agent_count, all_latencies, failures, elapsed):
     if all_latencies:
         print(f"p50_ms={percentile(all_latencies, 0.50):.1f}")
         print(f"p95_ms={percentile(all_latencies, 0.95):.1f}")
+        print(f"p99_ms={percentile(all_latencies, 0.99):.1f}")
         print(f"max_ms={max(all_latencies):.1f}")
     for failure in failures[:10]:
         print(f"failure={failure}")
