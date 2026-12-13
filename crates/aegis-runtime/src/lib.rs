@@ -115,12 +115,13 @@ impl MutationRuntime {
     }
 
     fn try_acquire(&self) -> Option<MutationPermit<'_>> {
+        // Dropping a permit releases the slot. Only construct one for its owner.
         self.active_mutation
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-            .then_some(MutationPermit {
-                active: &self.active_mutation,
-            })
+            .ok()?;
+        Some(MutationPermit {
+            active: &self.active_mutation,
+        })
     }
 }
 
@@ -1092,6 +1093,10 @@ impl ReadOnlyPlatform for NativeWindowsPlatform {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/dispatch.rs"]
+mod dispatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -1161,7 +1166,7 @@ mod tests {
         }
     }
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1379,7 +1384,7 @@ mod tests {
         )
     }
 
-    fn request(operation: AgentOperation) -> AgentRequest {
+    pub(super) fn request(operation: AgentOperation) -> AgentRequest {
         AgentRequest {
             api_version: aegis_protocol::API_VERSION,
             contract_version: aegis_protocol::CAPABILITY_CONTRACT_VERSION,
@@ -1571,7 +1576,7 @@ mod tests {
         let sessions = Arc::new(MutationSessionStore::new(dir.join("approvals"), sid).unwrap());
         let runtime = Arc::new(MutationRuntime::new(dir.join("runtime")).unwrap());
         let runtime_for_plane = runtime.clone();
-        let _permit = runtime.try_acquire().unwrap();
+        let permit = runtime.try_acquire().unwrap();
         let mut policy = PolicyEngine::new();
         policy
             .register_agent(
@@ -1610,8 +1615,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let audit = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(!audit.contains("mutation_intent"));
-        drop(_permit);
+        // A rejected contender must not release the original holder's permit.
+        let still_busy = runtime.try_acquire().is_none();
+        drop(permit);
+        let available_after_release = runtime.try_acquire().is_some();
         fs::remove_dir_all(dir).unwrap();
+        assert!(still_busy);
+        assert!(available_after_release);
     }
 
     #[test]
