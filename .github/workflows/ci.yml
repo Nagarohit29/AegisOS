@@ -120,6 +120,51 @@ jobs:
           TEMP: ${{ runner.temp }}
         run: ./scripts/soak_windows_stack.ps1 -MeasureLatency
 
+  windows-audit-service:
+    name: installed Windows audit service
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+
+      - name: Build default release binaries
+        run: cargo build --release --locked --bin aegis-audit-broker --bin aegis-agentd --bin aegisctl
+
+      - name: Verify a fresh service installation across restart
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Service installation requires a disposable GitHub-hosted machine.'
+          }
+          ./scripts/install_audit_broker.ps1
+          try {
+            $installed = Join-Path $env:ProgramFiles 'AegisOS\AuditBroker\aegis-audit-broker.exe'
+            $release = Get-FileHash -LiteralPath 'target\release\aegis-audit-broker.exe'
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne $release.Hash) {
+              throw 'Installed broker differs from the release build.'
+            }
+            ./scripts/manage_audit_broker.ps1 -Action Start
+            ./scripts/smoke_installed_broker.ps1
+            ./scripts/manage_audit_broker.ps1 -Action Restart
+            ./scripts/smoke_installed_broker.ps1
+          }
+          finally {
+            ./scripts/manage_audit_broker.ps1 -Action Stop
+          }
+
   security-audit:
     name: dependency audit
     runs-on: ubuntu-24.04

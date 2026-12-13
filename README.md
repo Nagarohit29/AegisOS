@@ -132,6 +132,8 @@ Native Windows verification is performed with Visual Studio 2022 and Windows SDK
 
 ### Gateway recovery and request parsing
 
+The installed-service CI job runs only on a disposable GitHub-hosted Windows machine. It installs a fresh manual-start audit service, verifies the executable against the default release build, runs the installed gateway smoke suite before and after a service restart, and stops the service. This job never installs the mutation broker. The separate console test below does not require installation.
+
 On an isolated Windows host with release binaries and the default audit pipe free, run `./scripts/smoke_windows_stack.ps1 -CheckRecovery`. The test waits for HTTP 100 Continue, stops its own console broker while a read is pending, and requires HTTP 503 with no response data. It restarts the broker against the same journal, checks that the original gateway can serve another read, and verifies four committed audit records for the two successful reads. It never stops an installed service.
 
 Run `cargo test --locked -p aegis-runtime --lib http_server::route_tests` for the in-process gateway suite. Its deterministic parser tests exercise every single-byte substitution and truncation of a sample read, mismatched lengths, and the 32 KiB body limit. Generated inputs are never sent to the live gateway.
