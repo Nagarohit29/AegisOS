@@ -81,7 +81,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         for minute, burst_size in enumerate(burst_sizes):
             batch_start = started + minute * 60
-            intervals, batch_failures = run_minute(
+            intervals, start_lags, batch_failures = run_minute(
                 executor, tokens, args.requests_per_agent_per_minute, minute, batch_start, burst_size
             )
             batch_latencies = [(end - start) * 1000 for start, end in intervals]
@@ -93,7 +93,9 @@ def main():
                 f"burst_size={burst_size} peak_in_flight={peak_overlap(intervals)} "
                 f"req_per_sec={len(batch_latencies) / batch_elapsed:.2f} "
                 f"p50_ms={percentile(batch_latencies, 0.50):.1f} "
-                f"p95_ms={percentile(batch_latencies, 0.95):.1f}",
+                f"p95_ms={percentile(batch_latencies, 0.95):.1f} "
+                f"start_lag_p95_ms={percentile(start_lags, 0.95):.1f} "
+                f"start_lag_max_ms={max(start_lags, default=0):.1f}",
                 flush=True,
             )
 
@@ -108,7 +110,7 @@ def run_minute(executor, tokens, requests_per_agent, minute, batch_start, burst_
         for agent_index, token in enumerate(tokens)
     ]
     interval = 60.0 / max(1, len(tasks))
-    futures = []
+    targets = {}
     # Group adjacent agents without changing their request budgets or the
     # minute's schedule. Each group has its own bounded rendezvous.
     for index in range(0, len(tasks), burst_size):
@@ -120,15 +122,18 @@ def run_minute(executor, tokens, requests_per_agent, minute, batch_start, burst_
         gate = threading.Barrier(len(group)) if len(group) > 1 else None
         for agent_index, request_index, token in group:
             request_id = f"soak-{minute}-{agent_index}-{request_index}"
-            futures.append(executor.submit(send_request, token, request_id, gate))
+            targets[executor.submit(send_request, token, request_id, gate)] = target
 
     intervals = []
-    for future in concurrent.futures.as_completed(futures):
+    start_lags = []
+    for future in concurrent.futures.as_completed(targets):
         try:
-            intervals.append(future.result())
+            start, end = future.result()
+            intervals.append((start, end))
+            start_lags.append(max(0, start - targets[future]) * 1000)
         except Exception as error:  # surfaced with a bounded sample below
             failures.append(type(error).__name__)
-    return intervals, failures
+    return intervals, start_lags, failures
 
 
 def report_summary(args, agent_count, all_latencies, failures, elapsed):

@@ -16,6 +16,7 @@ from unittest.mock import patch
 import gateway_test_support as support
 import smoke_local_api as smoke
 import soak_local_api as soak
+import soak_timings as timings
 
 
 class GatewayFixtures(unittest.TestCase):
@@ -218,6 +219,18 @@ class SoakClient(unittest.TestCase):
         self.assertEqual(soak.peak_overlap([(1, 7), (2, 4), (4, 5), (6, 8)]), 2)
         self.assertEqual(soak.peak_overlap([(1, 2)] * 10), 10)
 
+    def test_start_lag_is_separate_from_http_latency(self):
+        def delayed(token, request_id, gate):
+            start = int(request_id.split("-")[2]) * 30 + 0.125
+            return start, start + 0.25
+
+        with patch.object(soak, "send_request", side_effect=delayed), \
+                soak.concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            intervals, lags, failures = soak.run_minute(executor, ["a", "b"], 1, 0, 0, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(lags, [125, 125])
+        self.assertEqual([end - start for start, end in intervals], [0.25, 0.25])
+
     def test_invalid_bursts_rejected_before_creating_agents(self):
         for options in (["--burst-sizes", "5", "10"],
                         ["--burst-sizes", "3", "3", "3"],
@@ -257,6 +270,56 @@ class SoakClient(unittest.TestCase):
         with patch.object(soak, "request", return_value=(200, {"status": "failed"})):
             with self.assertRaises(RuntimeError):
                 soak.send_request("dummy", "test")
+
+
+class SoakTimings(unittest.TestCase):
+    def setUp(self):
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.broker = (b"private broker startup\nsoak_store_us=0 1000 2000 3000\r\n"
+                       b"soak_store_us=1000 2000 3000 4000\n")
+        self.gateway = (b"private gateway startup\nsoak_pipe_us=1000 7000\n"
+                        b"soak_pipe_us=1000 11000\nsoak_route_us=2000 21000\n")
+
+    def check_logs(self, expected=1):
+        return timings.main([str(expected)], io.BytesIO(self.broker + self.gateway))
+
+    def test_matched_breakdown_uses_the_same_slowest_request(self):
+        # The largest storage time belongs to the faster dispatch.
+        self.broker += b"soak_store_us=1000 0 0 0\n" * 2
+        self.gateway += b"soak_pipe_us=0 2000\n" * 2 + b"soak_route_us=4000 50000\n"
+        self.assertEqual(self.check_logs(2), 0)
+        report = self.output.getvalue()
+        self.assertIn("soak_timing=record samples=4", report)
+        self.assertIn("soak_timing=store_per_request samples=2 p50_ms=16.000", report)
+        self.assertIn("slowest_dispatch_ms=50.000 pipe_including_store_ms=4.000 store_ms=2.000", report)
+        self.assertNotIn("private", report)
+
+    def test_rejects_missing_extra_and_malformed_timings_without_log_contents(self):
+        for expected in (0, 2):
+            self.assertEqual(self.check_logs(expected), 1)
+        original = self.broker
+        for fields in (b"0 1 2 3", b"0 1", b"0 0 0 private", b"-1 0 0 0", b"9" * 13 + b" 0 0 0"):
+            with self.subTest(fields=fields):
+                self.broker = original + b"soak_store_us=" + fields + b"\n"
+                self.assertEqual(self.check_logs(), 1)
+        self.broker = original
+        self.gateway = b""
+        self.assertEqual(self.check_logs(), 1)
+        self.assertNotIn("private", self.output.getvalue())
+        self.assertNotIn("slowest_dispatch", self.output.getvalue())
+
+    def test_rejects_impossible_nested_durations(self):
+        original = self.gateway
+        for value in (b"soak_pipe_us=0 100", b"soak_pipe_us=50000 7000"):
+            self.gateway = original.replace(b"soak_pipe_us=1000 7000", value)
+            self.assertEqual(self.check_logs(), 1)
+        self.assertNotIn("slowest_dispatch", self.output.getvalue())
+
+    def test_only_a_request_count_is_accepted_on_the_command_line(self):
+        for args in ([], ["private.log"], ["broker.log", "gateway.log", "1"]):
+            self.assertEqual(timings.main(args, io.BytesIO(self.broker + self.gateway)), 1)
+        self.assertNotIn("private", self.output.getvalue())
+        self.assertNotIn("slowest_dispatch", self.output.getvalue())
 
 
 class SmokeClient(unittest.TestCase):

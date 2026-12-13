@@ -95,11 +95,26 @@ jobs:
 
       - name: Run release benchmark
         shell: pwsh
-        run: ./scripts/benchmark_windows.ps1 -SkipReleaseBuild
+        run: |
+          $defaultVolume = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath())
+          Write-Host "runner_temp_volume_differs=$($defaultVolume -ne [IO.Path]::GetPathRoot($env:RUNNER_TEMP))"
+          ./scripts/benchmark_windows.ps1 -SkipReleaseBuild
+
+      - name: Compare audit append times in runner temp
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: cargo test --release --locked -p aegis-audit --lib broker_active_segment_append_scaling_benchmark -- --ignored --nocapture
+
+      - name: Build isolated timing binaries
+        run: cargo build --release --locked --features aegis-runtime/soak-timings --bin aegis-agentd --bin aegis-audit-broker
 
       - name: Run isolated broker and gateway soak
         shell: pwsh
-        run: ./scripts/soak_windows_stack.ps1
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: ./scripts/soak_windows_stack.ps1 -MeasureLatency
 
   security-audit:
     name: dependency audit

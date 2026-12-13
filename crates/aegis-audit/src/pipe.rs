@@ -113,7 +113,11 @@ impl BrokerAuditClient {
 
     #[cfg(windows)]
     fn append_over_pipe(&self, event: &AuditEvent) -> io::Result<()> {
+        #[cfg(feature = "soak-timings")]
+        let started = std::time::Instant::now();
         let mut pipe = connect_pipe(&self.pipe_name)?;
+        #[cfg(feature = "soak-timings")]
+        let connected = started.elapsed();
         let request = serde_json::to_vec(&AppendRequest {
             version: PROTOCOL_VERSION,
             event: event.clone(),
@@ -143,6 +147,13 @@ impl BrokerAuditClient {
             io::Error::new(io::ErrorKind::InvalidData, "invalid audit broker response")
         })?;
         pipe.write_all(&[ACK_BYTE])?;
+        #[cfg(feature = "soak-timings")]
+        let _ = writeln!(
+            io::stdout(),
+            "soak_pipe_us={} {}",
+            connected.as_micros(),
+            started.elapsed().saturating_sub(connected).as_micros(),
+        );
         if !response.ok {
             return Err(io::Error::other(
                 response
