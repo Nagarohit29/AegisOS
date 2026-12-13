@@ -256,7 +256,8 @@ impl StageStore {
     ) -> Result<(), StageError> {
         let record = self.load_record(artifact_id)?;
         check_owner(&record.artifact, approving_sid, session_id)?;
-        let _ = fs::remove_file(&record.payload_path);
+        // The committed rename consumed the payload. Its old name may now
+        // belong to a different file, so only retire the staging record.
         fs::remove_file(self.record_path(artifact_id)).map_err(|_| StageError::Storage)?;
         Ok(())
     }
@@ -786,6 +787,32 @@ mod tests {
             store.get(&artifact.artifact_id, &sid, "session-1"),
             Err(StageError::NotFound)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completion_preserves_a_new_file_at_the_consumed_payload_path() {
+        let root = temp_dir("completed-stage");
+        fs::create_dir_all(&root).unwrap();
+        let source = write_source(&root, "source.txt", b"new data");
+        let destination = root.join("destination.txt");
+        let store = StageStore::new(root.join("metadata"), 1024, 4096).unwrap();
+        let sid = test_sid();
+        let artifact = store
+            .stage_from_path(&source, &destination, &sid, "session-1")
+            .unwrap();
+        let id = &artifact.artifact_id;
+        let payload = store.payload_path_for_test(id);
+        fs::rename(&payload, &destination).unwrap();
+        fs::write(&payload, b"unrelated").unwrap();
+        assert_eq!(
+            store.complete_for_runtime(id, &sid, "other-session"),
+            Err(StageError::SessionMismatch)
+        );
+        store.complete_for_runtime(id, &sid, "session-1").unwrap();
+        assert_eq!(store.get(id, &sid, "session-1"), Err(StageError::NotFound));
+        assert_eq!(fs::read(destination).unwrap(), b"new data");
+        assert_eq!(fs::read(&payload).unwrap(), b"unrelated");
         fs::remove_dir_all(root).unwrap();
     }
 

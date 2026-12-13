@@ -1,6 +1,5 @@
 use aegis_core::{FilesystemMutationAction, MutationPathIdentity, MutationPlan, MutationPlatform};
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -187,12 +186,6 @@ impl WindowsMutationAdapter {
         }
         Ok(staged)
     }
-
-    fn finish_staged(&self, plan: &MutationPlan) {
-        if let Some(staged) = plan.staged_artifact_path.as_deref() {
-            let _ = fs::remove_file(staged);
-        }
-    }
 }
 
 impl MutationPlatform for WindowsMutationAdapter {
@@ -224,9 +217,7 @@ impl MutationPlatform for WindowsMutationAdapter {
             Some(&destination_parent_observation.identity),
             None,
             false,
-        )?;
-        self.finish_staged(plan);
-        Ok(())
+        )
     }
 
     fn replace(&self, plan: &MutationPlan) -> Result<(), Self::Error> {
@@ -262,9 +253,7 @@ impl MutationPlatform for WindowsMutationAdapter {
             Some(&destination_parent_observation.identity),
             Some(approved),
             true,
-        )?;
-        self.finish_staged(plan);
-        Ok(())
+        )
     }
 
     fn move_same_volume(&self, plan: &MutationPlan) -> Result<(), Self::Error> {
