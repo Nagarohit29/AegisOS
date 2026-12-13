@@ -144,6 +144,8 @@ Every successful reply must match its request ID. The isolated runner verifies t
 
 ### Windows soak timings
 
+The hosted Windows job runs the audit append benchmark twice, first in the default Windows temporary directory and then in GitHub's job temporary directory. Compare `append_ms` at matching record counts on the same runner. The isolated soak uses the job directory. The log reports whether the two directories are on different volumes. A single pair of measurements cannot establish the cause of a latency spike.
+
 CI builds the gateway and console broker with the optional `soak-timings` feature for the isolated soak. For a local run, use a test host with the default pipe free. Build with `cargo build --release --locked --features aegis-runtime/soak-timings --bin aegis-agentd --bin aegis-audit-broker` and run `./scripts/soak_windows_stack.ps1 -MeasureLatency`. Rebuild without the feature before using the binaries outside the test. The test keeps the normal workload, deadlines, archive verification and durability barriers.
 
 Client start lag measures delay from scheduled release to the start of HTTP work. HTTP latency includes waiting for acceptance. Gateway timing starts at socket acceptance. The dispatch measurement includes the two audit calls. Each pipe exchange includes broker storage time, including both checkpoint writes and the journal write. The summary shows the nested times for the same slowest dispatch, since independently computed percentiles can describe different requests. These elapsed times include any time the runner suspended a process.
