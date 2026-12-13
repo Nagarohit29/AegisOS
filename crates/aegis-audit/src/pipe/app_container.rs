@@ -1,11 +1,11 @@
 //! Identify the current process's AppContainer for container-local IPC.
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    GetTokenInformation, PSID, SECURITY_MAX_SID_SIZE, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
     TokenAppContainerSid,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -20,6 +20,10 @@ pub fn current_app_container_sid() -> io::Result<Option<String>> {
     }
     // SAFETY: the successful call transferred a new handle to this function.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    token_app_container_sid(token.as_handle())
+}
+
+fn token_app_container_sid(token: BorrowedHandle<'_>) -> io::Result<Option<String>> {
     #[repr(C)]
     struct TokenInfo {
         info: TOKEN_APPCONTAINER_INFORMATION,
@@ -43,12 +47,18 @@ pub fn current_app_container_sid() -> io::Result<Option<String>> {
     {
         return Err(io::Error::last_os_error());
     }
-    let sid = buffer.info.TokenAppContainer;
+    // SAFETY: on success Windows returns null or a SID in the still-live buffer.
+    unsafe { package_sid_text(buffer.info.TokenAppContainer) }
+}
+
+/// # Safety
+/// `sid` must be null or point to a valid SID that stays live through this call.
+unsafe fn package_sid_text(sid: PSID) -> io::Result<Option<String>> {
     if sid.is_null() {
         return Ok(None);
     }
     let mut text = null_mut();
-    // SAFETY: the SID is backed by the live token information buffer.
+    // SAFETY: the caller guarantees a valid SID and the output pointer is writable.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -64,3 +74,7 @@ pub fn current_app_container_sid() -> io::Result<Option<String>> {
     };
     Ok(Some(value))
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/app_container.rs"]
+mod tests;
