@@ -178,8 +178,12 @@ class SoakClient(unittest.TestCase):
         agents = [(str(index), f"fixture-{index}") for index in range(10)]
         self.agents = self.enterContext(patch.object(soak, "test_agents", return_value=agents))
 
+    @staticmethod
+    def success(body, headers, timeout):
+        return 200, {"status": "ok", "request_id": json.loads(body)["request_id"]}
+
     def test_rate_and_unique_requests_across_minutes(self):
-        with patch.object(soak, "request", return_value=(200, {"status": "ok"})) as send:
+        with patch.object(soak, "request", side_effect=self.success) as send:
             soak.main()
         self.agents.assert_called_once_with(10)
         self.assertEqual(self.clock, 117)
@@ -194,6 +198,40 @@ class SoakClient(unittest.TestCase):
             self.assertEqual(headers["Authorization"], "Bearer fixture-" + request_id.split("-")[2])
         self.assertEqual(ids, {f"soak-{m}-{a}-{i}" for m in range(2) for a in range(10) for i in range(2)})
         self.assertIn("requests_completed=40\nrequests_failed=0", self.output.getvalue())
+
+    def test_synchronized_groups_keep_the_same_per_agent_budget(self):
+        argv = ["soak", "--duration-seconds", "120", "--requests-per-agent-per-minute", "2",
+                "--workers", "10", "--burst-sizes", "5", "10"]
+        with patch("sys.argv", argv), patch.object(soak, "request", side_effect=self.success) as send, \
+                patch.object(soak.threading, "Barrier", wraps=soak.threading.Barrier) as groups:
+            soak.main()
+        self.assertEqual([call.args[0] for call in groups.call_args_list], [5, 5, 5, 5, 10, 10])
+        requests = [json.loads(call.args[0])["request_id"] for call in send.call_args_list]
+        self.assertCountEqual(requests, [f"soak-{m}-{a}-{i}"
+                                         for m in range(2) for a in range(10) for i in range(2)])
+        self.assertEqual(self.clock, 90)
+        self.assertIn("burst_size=5", self.output.getvalue())
+        self.assertIn("burst_size=10", self.output.getvalue())
+
+    def test_peak_counts_overlapping_requests_and_releases_finished_slots(self):
+        self.assertEqual(soak.peak_overlap([]), 0)
+        self.assertEqual(soak.peak_overlap([(1, 7), (2, 4), (4, 5), (6, 8)]), 2)
+        self.assertEqual(soak.peak_overlap([(1, 2)] * 10), 10)
+
+    def test_invalid_bursts_rejected_before_creating_agents(self):
+        for options in (["--burst-sizes", "5", "10"],
+                        ["--burst-sizes", "3", "3", "3"],
+                        ["--burst-sizes", "1", "5", "10", "--workers", "9"]):
+            with self.subTest(options=options), patch("sys.argv", ["soak", *options]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                soak.main()
+            self.assertEqual(error.exception.code, 2)
+        self.agents.assert_not_called()
+
+    def test_success_for_another_request_is_rejected(self):
+        for payload in ({"status": "ok"}, {"status": "ok", "request_id": "other"}):
+            with patch.object(soak, "request", return_value=(200, payload)), self.assertRaises(RuntimeError):
+                soak.send_request("dummy", "test")
 
     def test_worker_errors_fail_run_without_disclosing_details(self):
         with patch.object(soak, "request", side_effect=TimeoutError("private detail")):

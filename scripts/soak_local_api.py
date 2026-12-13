@@ -4,12 +4,13 @@
 import argparse
 import concurrent.futures
 import json
+import threading
 import time
 
 from gateway_test_support import request, test_agents
 
 
-def send_request(token: str, request_id: str) -> float:
+def send_request(token: str, request_id: str, gate=None) -> tuple[float, float]:
     body = json.dumps({
         "api_version": 1,
         "request_id": request_id,
@@ -19,12 +20,24 @@ def send_request(token: str, request_id: str) -> float:
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
     }
+    if gate is not None:
+        gate.wait(timeout=10)
     started = time.monotonic()
     status, payload = request(body, headers, timeout=10)
-    elapsed_ms = (time.monotonic() - started) * 1000
-    if status != 200 or payload.get("status") != "ok":
+    finished = time.monotonic()
+    if status != 200 or payload.get("status") != "ok" or payload.get("request_id") != request_id:
         raise RuntimeError(f"unexpected gateway response: {status}")
-    return elapsed_ms
+    return started, finished
+
+
+def peak_overlap(intervals):
+    """Count successful calls in flight. Ties release a slot before starting a new call."""
+    changes = [(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals]
+    active = peak = 0
+    for _, change in sorted(changes):
+        active += change
+        peak = max(peak, active)
+    return peak
 
 
 def percentile(values, fraction):
@@ -39,6 +52,8 @@ def main():
     parser.add_argument("--duration-seconds", type=int, default=180)
     parser.add_argument("--requests-per-agent-per-minute", type=int, default=45)
     parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--burst-sizes", type=int, nargs="+", choices=(1, 5, 10),
+                        help="One synchronized group size per minute (default: evenly spaced)")
     args = parser.parse_args()
 
     if args.duration_seconds < 60 or args.duration_seconds > 600 or args.duration_seconds % 60:
@@ -47,6 +62,10 @@ def main():
         parser.error("--requests-per-agent-per-minute must be between 1 and 55")
     if not 1 <= args.workers <= 64:
         parser.error("--workers must be between 1 and 64")
+    minutes = args.duration_seconds // 60
+    burst_sizes = args.burst_sizes or [1] * minutes
+    if len(burst_sizes) != minutes or max(burst_sizes) > args.workers:
+        parser.error("supply one burst size per minute, each no larger than the worker count")
 
     print("soak_stage=agents", flush=True)
     tokens = [token for _, token in test_agents(10)]
@@ -57,20 +76,21 @@ def main():
     all_latencies = []
     failures = []
     started = time.monotonic()
-    minutes = args.duration_seconds // 60
 
     print("soak_stage=requests", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
-        for minute in range(minutes):
+        for minute, burst_size in enumerate(burst_sizes):
             batch_start = started + minute * 60
-            batch_latencies, batch_failures = run_minute(
-                executor, tokens, args.requests_per_agent_per_minute, minute, batch_start
+            intervals, batch_failures = run_minute(
+                executor, tokens, args.requests_per_agent_per_minute, minute, batch_start, burst_size
             )
+            batch_latencies = [(end - start) * 1000 for start, end in intervals]
             failures.extend(batch_failures)
             all_latencies.extend(batch_latencies)
             batch_elapsed = max(0.001, time.monotonic() - batch_start)
             print(
                 f"minute={minute + 1} completed={len(batch_latencies)}/{total_per_minute} "
+                f"burst_size={burst_size} peak_in_flight={peak_overlap(intervals)} "
                 f"req_per_sec={len(batch_latencies) / batch_elapsed:.2f} "
                 f"p50_ms={percentile(batch_latencies, 0.50):.1f} "
                 f"p95_ms={percentile(batch_latencies, 0.95):.1f}",
@@ -80,7 +100,7 @@ def main():
     report_summary(args, len(tokens), all_latencies, failures, time.monotonic() - started)
 
 
-def run_minute(executor, tokens, requests_per_agent, minute, batch_start):
+def run_minute(executor, tokens, requests_per_agent, minute, batch_start, burst_size):
     failures = []
     tasks = [
         (agent_index, request_index, token)
@@ -89,21 +109,26 @@ def run_minute(executor, tokens, requests_per_agent, minute, batch_start):
     ]
     interval = 60.0 / max(1, len(tasks))
     futures = []
-    for index, (agent_index, request_index, token) in enumerate(tasks):
+    # Group adjacent agents without changing their request budgets or the
+    # minute's schedule. Each group has its own bounded rendezvous.
+    for index in range(0, len(tasks), burst_size):
         target = batch_start + index * interval
         delay = target - time.monotonic()
         if delay > 0:
             time.sleep(delay)
-        request_id = f"soak-{minute}-{agent_index}-{request_index}"
-        futures.append(executor.submit(send_request, token, request_id))
+        group = tasks[index:index + burst_size]
+        gate = threading.Barrier(len(group)) if len(group) > 1 else None
+        for agent_index, request_index, token in group:
+            request_id = f"soak-{minute}-{agent_index}-{request_index}"
+            futures.append(executor.submit(send_request, token, request_id, gate))
 
-    batch_latencies = []
+    intervals = []
     for future in concurrent.futures.as_completed(futures):
         try:
-            batch_latencies.append(future.result())
+            intervals.append(future.result())
         except Exception as error:  # surfaced with a bounded sample below
             failures.append(type(error).__name__)
-    return batch_latencies, failures
+    return intervals, failures
 
 
 def report_summary(args, agent_count, all_latencies, failures, elapsed):

@@ -148,6 +148,19 @@ function Assert-AegisSoakResult {
     }
 }
 
+function Assert-AegisSoakArchive {
+    param([string[]]$Verification, [int]$ExpectedRequests)
+    # Only a fresh console archive has exactly two entries per successful
+    # system_info request, one for authorization and one for execution.
+    $verified = @($Verification -cmatch '^audit_archive_verified=')
+    $committed = @($Verification -cmatch '^committed_sequence=')
+    $expected = 2 * $ExpectedRequests
+    if ($ExpectedRequests -le 0 -or $verified.Count -ne 1 -or $verified[0] -cne 'audit_archive_verified=true' -or
+        $committed.Count -ne 1 -or $committed[0] -cne "committed_sequence=$expected") {
+        throw "Expected a verified soak archive with $expected committed records."
+    }
+}
+
 function New-AegisResourceSample {
     param(
         [System.Diagnostics.Stopwatch]$Watch,

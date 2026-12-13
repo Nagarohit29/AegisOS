@@ -130,6 +130,14 @@ For a three-minute sustained run with ten isolated test agents against the insta
 
 Native Windows verification is performed with Visual Studio 2022 and Windows SDK 10.0.26100.0. The suite includes HMAC/checkpoint tamper tests, append-intent crash recovery, bounded segment rotation, Windows DPAPI and named-pipe integration with 80 concurrent append requests, gateway HTTP framing/authentication checks, and Windows adapter tests. `scripts\\smoke_windows_stack.ps1` runs the broker and gateway together in isolated temporary directories, then runs the live API smoke test. The smoke script supports --expected-system-status 200 and --expect-process-list for a Windows agent enrolled with both read-only capabilities; its defaults retain the Linux/WSL unsupported-platform check.
 
+### Gateway concurrency
+
+On an isolated Windows host with release binaries and the default audit pipe free, run `./scripts/soak_windows_stack.ps1 -ConcurrencySweep`. The runner refuses to start if the installed broker owns that pipe. The standard CI run remains three minutes at 450 requests per minute.
+
+The sweep sends 550 read-only system information requests per minute for six minutes. Ten temporary agents start requests in groups of 1, 5, 10, 10, 5 and 1 across successive minutes. Compare the two single-request minutes to see whether latency returns to its starting level. Each minute reports the group size, peak number of overlapping successful requests and p50 and p95 response times. Timing starts after each group is released.
+
+Every successful reply must match its request ID. The isolated runner verifies the archive and expects two records per request, for 6,600 records in the sweep.
+
 ### Coverage
 
 On pull requests to `main` and pushes to `main`, the [Coverage workflow](.github/workflows/coverage.yml) runs the Windows Rust workspace tests and Python 3.13 unit tests under instrumentation. The job summary lists line coverage by file and language. The `windows-coverage` artifact contains the summary, both LCOV files and Python XML for 14 days.
