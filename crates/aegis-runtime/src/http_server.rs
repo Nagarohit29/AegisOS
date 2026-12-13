@@ -21,10 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::timeout_at;
 
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_HEADER_BUFFER_BYTES: usize = 8 * 1024;
+const MAX_CONNECTIONS: usize = 16;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUESTS_PER_WINDOW: u16 = 60;
@@ -63,47 +65,72 @@ pub fn serve_local(port: u16) -> io::Result<()> {
         println!("AegisOS local API listening on http://127.0.0.1:{port}");
         println!("Loopback only; remote connections are not accepted. Press Ctrl+C to stop.");
 
-        let rate_limiter = Arc::new(Mutex::new(RateLimiter::default()));
-        loop {
-            let (stream, _) = listener.accept().await?;
-            stream.set_nodelay(true)?;
+        serve_connections(listener, store_directory, gateway_session, || {
+            BrokerAuditClient::new(DEFAULT_PIPE_NAME)
+        })
+        .await
+    })
+}
 
+async fn serve_connections<A: AuditSink + 'static>(
+    listener: TcpListener,
+    store_directory: std::path::PathBuf,
+    gateway_session: GatewaySession,
+    make_audit: impl Fn() -> A + Clone + Send + 'static,
+) -> io::Result<()> {
+    let port = listener.local_addr()?.port();
+    let rate_limiter = Arc::new(Mutex::new(RateLimiter::default()));
+    let mut connections = JoinSet::new();
+    loop {
+        // Reserve capacity before accepting a socket. JoinSet also cancels
+        // outstanding connections if the listener exits.
+        if connections.len() >= MAX_CONNECTIONS {
+            connections
+                .join_next()
+                .await
+                .transpose()
+                .map_err(io::Error::other)?;
+        }
+        let (stream, _) = listener.accept().await?;
+        let deadline = Instant::now() + CONNECTION_TIMEOUT;
+        stream.set_nodelay(true)?;
+
+        let store_directory = store_directory.clone();
+        let gateway_session = gateway_session.clone();
+        let rate_limiter = Arc::clone(&rate_limiter);
+        let make_audit = make_audit.clone();
+        let service = service_fn(move |request| {
             let store_directory = store_directory.clone();
             let gateway_session = gateway_session.clone();
             let rate_limiter = Arc::clone(&rate_limiter);
-            let service = service_fn(move |request| {
-                let store_directory = store_directory.clone();
-                let gateway_session = gateway_session.clone();
-                let rate_limiter = Arc::clone(&rate_limiter);
-                async move {
-                    Ok::<_, Infallible>(
-                        route_request(
-                            request,
-                            port,
-                            &store_directory,
-                            BrokerAuditClient::new(DEFAULT_PIPE_NAME),
-                            &gateway_session,
-                            &rate_limiter,
-                        )
-                        .await,
+            let audit = make_audit();
+            async move {
+                Ok::<_, Infallible>(
+                    route_request(
+                        request,
+                        port,
+                        &store_directory,
+                        audit,
+                        &gateway_session,
+                        &rate_limiter,
+                        deadline,
                     )
-                }
-            });
-
-            let io = TokioIo::new(stream);
-            let connection = hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .max_buf_size(MAX_HEADER_BUFFER_BYTES)
-                .serve_connection(io, service);
-
-            // One connection is handled at a time. A stalled local client cannot
-            // hold the dispatcher indefinitely.
-            match timeout(CONNECTION_TIMEOUT, connection).await {
-                Ok(Ok(())) | Err(_) => {}
-                Ok(Err(_)) => {}
+                    .await,
+                )
             }
-        }
-    })
+        });
+
+        let io = TokioIo::new(stream);
+        let connection = hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(MAX_HEADER_BUFFER_BYTES)
+            .serve_connection(io, service);
+
+        connections.spawn(async move {
+            // A disconnect or a timeout only closes this connection.
+            let _ = timeout_at(deadline.into(), connection).await;
+        });
+    }
 }
 
 async fn route_request<B>(
@@ -113,6 +140,7 @@ async fn route_request<B>(
     audit: impl AuditSink,
     gateway_session: &GatewaySession,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
+    deadline: Instant,
 ) -> Response<Full<Bytes>>
 where
     B: Body<Data = Bytes>,
@@ -209,24 +237,10 @@ where
         );
     };
 
-    // Reload the small credential set per request. This is request-driven, not
-    // polling, and makes enrollment/revocation effective immediately.
-    let agent_store = match AgentStore::load(store_directory) {
-        Ok(store) => store,
-        Err(_) => {
-            return response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                AgentResponse::failure(unknown_id, "agent_store_unavailable"),
-            );
-        }
+    let (mut agent_store, agent_id) = match authenticate(store_directory, token) {
+        Ok(verified) => verified,
+        Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
     };
-    let Some(agent) = agent_store.authenticate(token) else {
-        return response(
-            StatusCode::UNAUTHORIZED,
-            AgentResponse::failure(unknown_id, "unauthorized"),
-        );
-    };
-    let agent_id = agent.id.clone();
     if !rate_limiter
         .lock()
         .expect("rate limiter mutex poisoned")
@@ -247,32 +261,28 @@ where
         );
     }
 
-    let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(_) => {
-            return response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                AgentResponse::failure(unknown_id, "request_too_large"),
-            );
-        }
+    let length = content_length.expect("operation requests have a content length");
+    let (agent_request, waited) = match read_operation(body, length).await {
+        Ok(operation) => operation,
+        Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
     };
-    if body.len() != content_length.expect("operation requests have a content length") {
-        return response(
-            StatusCode::BAD_REQUEST,
-            AgentResponse::failure(unknown_id, "content_length_mismatch"),
-        );
+
+    // A pending body can outlive the credential or its grants. Refresh the
+    // policy snapshot without charging either rate limit a second time.
+    if waited {
+        match authenticate(store_directory, token) {
+            Ok((fresh, id)) if id == agent_id => agent_store = fresh,
+            Ok(_) => {
+                return response(
+                    StatusCode::UNAUTHORIZED,
+                    AgentResponse::failure(unknown_id, "unauthorized"),
+                );
+            }
+            Err((status, code)) => {
+                return response(status, AgentResponse::failure(unknown_id, code));
+            }
+        }
     }
-
-    let agent_request: AgentRequest = match serde_json::from_slice(&body) {
-        Ok(request) => request,
-        Err(_) => {
-            return response(
-                StatusCode::BAD_REQUEST,
-                AgentResponse::failure(unknown_id, "invalid_json"),
-            );
-        }
-    };
-
     let policy = match agent_store.policy_engine() {
         Ok(policy) => policy,
         Err(_) => {
@@ -297,8 +307,56 @@ where
             );
         }
     };
+    // A different synchronous operation may have delayed the timer. Do not
+    // start late work. Dispatch stays synchronous on the current-thread runtime
+    // so the gateway cannot interleave another operation's audit events.
+    if Instant::now() >= deadline {
+        return response(
+            StatusCode::REQUEST_TIMEOUT,
+            AgentResponse::failure(unknown_id, "request_timeout"),
+        );
+    }
     let result = plane.dispatch_with_session(session, agent_request);
     response(response_status(&result), result)
+}
+
+fn authenticate(
+    directory: &Path,
+    token: &str,
+) -> Result<(AgentStore, String), (StatusCode, &'static str)> {
+    let store = AgentStore::load(directory)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "agent_store_unavailable"))?;
+    let agent = store
+        .authenticate(token)
+        .ok_or((StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    let id = agent.id.clone();
+    Ok((store, id))
+}
+
+async fn read_operation<B>(
+    body: B,
+    length: usize,
+) -> Result<(AgentRequest, bool), (StatusCode, &'static str)>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut read = std::pin::pin!(Limited::new(body, MAX_BODY_BYTES).collect());
+    let mut waited = false;
+    let bytes = std::future::poll_fn(|cx| {
+        let result = read.as_mut().poll(cx);
+        waited |= result.is_pending();
+        result
+    })
+    .await
+    .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))?
+    .to_bytes();
+    if bytes.len() != length {
+        return Err((StatusCode::BAD_REQUEST, "content_length_mismatch"));
+    }
+    let request =
+        serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "invalid_json"))?;
+    Ok((request, waited))
 }
 
 fn response_status(result: &AgentResponse) -> StatusCode {
