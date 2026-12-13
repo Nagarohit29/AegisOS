@@ -275,23 +275,18 @@ class SoakClient(unittest.TestCase):
 class SoakTimings(unittest.TestCase):
     def setUp(self):
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.broker = root / "broker.log"
-        self.gateway = root / "gateway.log"
-        self.broker.write_bytes(b"private broker startup\nsoak_store_us=0 1000 2000 3000\r\n"
-                                b"soak_store_us=1000 2000 3000 4000\n")
-        self.gateway.write_bytes(b"private gateway startup\nsoak_pipe_us=1000 7000\n"
-                                 b"soak_pipe_us=1000 11000\nsoak_route_us=2000 21000\n")
+        self.broker = (b"private broker startup\nsoak_store_us=0 1000 2000 3000\r\n"
+                       b"soak_store_us=1000 2000 3000 4000\n")
+        self.gateway = (b"private gateway startup\nsoak_pipe_us=1000 7000\n"
+                        b"soak_pipe_us=1000 11000\nsoak_route_us=2000 21000\n")
 
     def check_logs(self, expected=1):
-        return timings.main([str(self.broker), str(self.gateway), str(expected)])
+        return timings.main([str(expected)], io.BytesIO(self.broker + self.gateway))
 
     def test_matched_breakdown_uses_the_same_slowest_request(self):
         # The largest storage time belongs to the faster dispatch.
-        with self.broker.open("ab") as output:
-            output.write(b"soak_store_us=1000 0 0 0\n" * 2)
-        with self.gateway.open("ab") as output:
-            output.write(b"soak_pipe_us=0 2000\n" * 2 + b"soak_route_us=4000 50000\n")
+        self.broker += b"soak_store_us=1000 0 0 0\n" * 2
+        self.gateway += b"soak_pipe_us=0 2000\n" * 2 + b"soak_route_us=4000 50000\n"
         self.assertEqual(self.check_logs(2), 0)
         report = self.output.getvalue()
         self.assertIn("soak_timing=record samples=4", report)
@@ -302,22 +297,28 @@ class SoakTimings(unittest.TestCase):
     def test_rejects_missing_extra_and_malformed_timings_without_log_contents(self):
         for expected in (0, 2):
             self.assertEqual(self.check_logs(expected), 1)
-        original = self.broker.read_bytes()
+        original = self.broker
         for fields in (b"0 1 2 3", b"0 1", b"0 0 0 private", b"-1 0 0 0", b"9" * 13 + b" 0 0 0"):
             with self.subTest(fields=fields):
-                self.broker.write_bytes(original + b"soak_store_us=" + fields + b"\n")
+                self.broker = original + b"soak_store_us=" + fields + b"\n"
                 self.assertEqual(self.check_logs(), 1)
-        self.broker.write_bytes(original)
-        self.gateway.unlink()
+        self.broker = original
+        self.gateway = b""
         self.assertEqual(self.check_logs(), 1)
         self.assertNotIn("private", self.output.getvalue())
         self.assertNotIn("slowest_dispatch", self.output.getvalue())
 
     def test_rejects_impossible_nested_durations(self):
-        original = self.gateway.read_bytes()
+        original = self.gateway
         for value in (b"soak_pipe_us=0 100", b"soak_pipe_us=50000 7000"):
-            self.gateway.write_bytes(original.replace(b"soak_pipe_us=1000 7000", value))
+            self.gateway = original.replace(b"soak_pipe_us=1000 7000", value)
             self.assertEqual(self.check_logs(), 1)
+        self.assertNotIn("slowest_dispatch", self.output.getvalue())
+
+    def test_only_a_request_count_is_accepted_on_the_command_line(self):
+        for args in ([], ["private.log"], ["broker.log", "gateway.log", "1"]):
+            self.assertEqual(timings.main(args, io.BytesIO(self.broker + self.gateway)), 1)
+        self.assertNotIn("private", self.output.getvalue())
         self.assertNotIn("slowest_dispatch", self.output.getvalue())
 
 

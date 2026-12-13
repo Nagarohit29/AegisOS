@@ -1,20 +1,21 @@
 """Summarize numeric timings from the isolated Windows soak, never raw logs."""
 
 import sys
-from pathlib import Path
 
 
-def samples(path, prefix, width):
-    rows = []
-    with path.open("rb") as stream:
-        for line in stream:
-            if not line.startswith(prefix):
-                continue
-            fields = line[len(prefix):].rstrip(b"\r\n").split(b" ")
-            if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
-                raise ValueError("invalid timing record")
-            rows.append(tuple(map(int, fields)))
-    return rows
+def samples(stream):
+    stores, pipes, routes = [], [], []
+    groups = {b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2)}
+    for line in stream:
+        marker, _, values = line.rstrip(b"\r\n").partition(b"=")
+        if marker not in groups:
+            continue
+        rows, width = groups[marker]
+        fields = values.split(b" ")
+        if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
+            raise ValueError("invalid timing record")
+        rows.append(tuple(map(int, fields)))
+    return stores, pipes, routes
 
 
 def report(stage, values):
@@ -29,10 +30,8 @@ def request_totals(rows):
     return [sum(a) + sum(b) for a, b in zip(rows[::2], rows[1::2], strict=True)]
 
 
-def summarize(broker, gateway, expected):
-    stores = samples(broker, b"soak_store_us=", 4)
-    pipes = samples(gateway, b"soak_pipe_us=", 2)
-    routes = samples(gateway, b"soak_route_us=", 2)
+def summarize(stream, expected):
+    stores, pipes, routes = samples(stream)
     for rows, names in (
         (stores, ("prepare", "intent", "record", "commit")),
         (pipes, ("connect", "exchange")),
@@ -62,10 +61,10 @@ def summarize(broker, gateway, expected):
     return True
 
 
-def main(args):
+def main(args, stream):
     try:
-        broker, gateway, expected = args
-        complete = summarize(Path(broker), Path(gateway), int(expected))
+        (expected,) = args
+        complete = summarize(stream, int(expected))
     except (OSError, ValueError):
         complete = False
     if complete:
@@ -75,4 +74,4 @@ def main(args):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(main(sys.argv[1:], sys.stdin.buffer))

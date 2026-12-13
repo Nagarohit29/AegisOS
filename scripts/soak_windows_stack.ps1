@@ -84,7 +84,9 @@ try {
     # original client and archive checks as the authority on success.
     $timingExit = 0
     if ($MeasureLatency) {
-        & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") $brokerLog $gatewayLog $expectedRequests
+        Get-Content -LiteralPath $brokerLog, $gatewayLog |
+            Where-Object { $_ -cmatch '^soak_(store|pipe|route)_us=' } |
+            & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") $expectedRequests
         $timingExit = $LASTEXITCODE
     }
     Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
