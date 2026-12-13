@@ -61,6 +61,9 @@ try {
         }
         & $manage -Action Start
         & $smoke
+        # Keep the unmodified default-release test above. Repeat on a fresh
+        # gateway with diagnostics to compare rollback and re-upgrade.
+        & $smoke -MeasureLatency
         & $manage -Action Stop
         $after = Get-TestAuditHistory $data
         Assert-TestAuditContinuity $before $after

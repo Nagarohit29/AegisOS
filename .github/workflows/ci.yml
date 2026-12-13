@@ -89,6 +89,9 @@ jobs:
         shell: pwsh
         run: ./scripts/smoke_management_foundation.ps1
 
+      - name: Check opt-in NTFS replacements using disposable files
+        run: cargo test --locked --lib -p aegis-runtime -p aegis-windows --features aegis-runtime/experimental-txf replace
+
       - name: Run isolated mutation harness
         shell: pwsh
         run: ./scripts/smoke_mutation_harness.ps1
@@ -142,6 +145,9 @@ jobs:
 
       - name: Build default release binaries
         run: cargo build --release --locked --bin aegis-audit-broker --bin aegis-agentd --bin aegisctl
+
+      - name: Build a separate diagnostic gateway for the service comparison
+        run: cargo build --release --locked --features aegis-runtime/soak-timings --target-dir target/diagnostic --bin aegis-agentd
 
       - name: Checkout the pre-service-refactor compatibility baseline
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

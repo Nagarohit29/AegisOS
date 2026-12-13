@@ -99,7 +99,17 @@ Only an explicitly constructed development coordinator can execute an approved p
 
 Only same-volume regular files in the approved user-space scope are eligible. Create/replace uses a private bounded staging area; move and delete do not accept staged content. Delete is quarantine-first and can be restored locally with `aegisctl quarantine restore <operation-id>`; the executor has no permanent-purge operation. The coordinator fails closed on stale or mismatched plans, conflicts, audit unavailability, invalid sessions, busy scheduling, or deadline expiry. Stable outcomes include `mutation_disabled`, `approval_session_invalid`, `mutation_conflict`, `mutation_recovery_needed`, `mutation_audit_unavailable`, `mutation_busy`, `mutation_deadline_exceeded`, and `mutation_succeeded`.
 
-Replacement requires the destination identity recorded at approval. After a successful create or replace, the rename has consumed the staged file and the coordinator removes only its metadata. The final Windows rename cannot atomically check the destination file ID. Keep production writes disabled until competing changes to the destination are excluded and the resulting file permissions are verified.
+**Replacement is off by default, even for the development coordinator.** The opt-in Windows experiment uses [Transactional NTFS](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfiletransactedw) (TxF). Microsoft recommends alternatives and warns that future Windows versions may lack TxF. Run the experiment only in disposable folders on local NTFS. It has no fallback to an overwriting rename.
+
+On a Windows host that supports TxF and allows the test process to create hard links and edit its own test files' DACLs, run the replacement regressions with the following command.
+
+```powershell
+cargo test --locked --lib -p aegis-runtime -p aegis-windows --features aegis-runtime/experimental-txf replace
+```
+
+The public preview remains metadata-only. Before issuing an approval, the trusted local caller reserves a pending ID, stages the bytes for that ID, and calls `bind_local_replacement`. This binds the destination identity, last-write time, current contents and access rules to the approval, along with the staged file's ID, size and SHA-256. An old or incomplete approval cannot authorize replacement. A changed version requires a fresh review.
+
+The adapter pins the directories under the approved root and checks both files again on exclusive transaction handles. Only the original file's unnamed data stream is rewritten. Its owner, group, discretionary access control list (DACL), inheritance flags and mandatory label are compared before and after commit. The experiment does not certify custom auditing policy or effective access for all Windows identities. It rejects read-only targets, non-regular files, reparse points, named-stream paths, multiple hard links and payloads or targets above 256 MiB. A successful transaction consumes only the approved payload. Cleanup checks the original file identity before discarding abandoned staging data. A missing file or a reused name cannot authorize a deletion. Treat `mutation_recovery_needed` as a request to inspect the file, staging and transaction record before further action. Never replay an uncertain write.
 
 Broader-user-file access, protected OS paths, cross-volume operations, registry/boot/driver/service/firewall/UAC/ACL changes, shell execution, and process termination are denied or out of scope. The installed broker remains Manual-start and unchanged; enabling this coordinator for production requires a separate explicit rollout decision and an installed-service smoke/replacement test.
 
@@ -144,6 +154,8 @@ Run `cargo test --locked -p aegis-runtime --lib http_server::route_tests` for th
 
 ### Gateway concurrency
 
+When a client sends an unauthorized request in pieces, the gateway sends the denial immediately. It then discards up to 32 KiB of trailing bytes for at most 200 ms within the existing connection deadline. This [staged close](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) keeps a late body from erasing a denial on Windows. No additional request is dispatched.
+
 The gateway can read other requests while one client is still sending its headers or body. At 16 connections it waits for a slot before accepting another socket. Each accepted connection has a ten-second deadline. If reading an operation body had to wait, the gateway authenticates the same agent again and reloads its grants before dispatch. Each request counts once against the rate limits.
 
 Ready requests can finish before earlier arrivals. The gateway still runs one audited operation at a time, keeping authorization, execution and completion together. It checks the deadline before starting that work. A synchronous operation already in progress can delay other requests and timer processing.
@@ -159,6 +171,10 @@ Every successful reply must match its request ID. The isolated runner verifies t
 The hosted Windows job runs the audit append benchmark twice, first in the default Windows temporary directory and then in GitHub's job temporary directory. Compare `append_ms` at matching record counts on the same runner. The isolated soak uses the job directory. The log reports whether the two directories are on different volumes. A single pair of measurements cannot establish the cause of a latency spike.
 
 CI builds the gateway and console broker with the optional `soak-timings` feature for the isolated soak. For a local run, use a test host with the default pipe free. Build with `cargo build --release --locked --features aegis-runtime/soak-timings --bin aegis-agentd --bin aegis-audit-broker` and run `./scripts/soak_windows_stack.ps1 -MeasureLatency`. Rebuild without the feature before using the binaries outside the test. The test keeps the normal workload, deadlines, archive verification and durability barriers.
+
+Use `./scripts/soak_windows_stack.ps1 -Minutes 10 -MeasureLatency` for 4,500 reads or `-Minutes 60` for 27,000. The isolated harness expects a fresh archive with exactly two records per successful read. It records memory, handles and CPU usage separately for the broker and gateway. The concurrency sweep has its own schedule. The installed-service runner keeps its original duration limits.
+
+The instrumented client and gateway record numeric connection timing, HTTP status and failure phase, including partial results. A connection with no client response never counts as a successful denial. The report pairs only unique loopback ports. Reused ports contribute to aggregate counts without attributing a particular client latency to a server request. The smoke client keeps its three-second timeout. The soak client's ten-second timeout tests a different workload.
 
 Client start lag measures delay from scheduled release to the start of HTTP work. HTTP latency includes waiting for acceptance. Gateway timing starts at socket acceptance. The dispatch measurement includes the two audit calls. Each pipe exchange includes broker storage time, including both checkpoint writes and the journal write. The summary shows the nested times for the same slowest dispatch, since independently computed percentiles can describe different requests. These elapsed times include any time the runner suspended a process.
 
