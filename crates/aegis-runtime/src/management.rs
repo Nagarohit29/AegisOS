@@ -84,17 +84,5 @@ impl ManagementBoundary {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_install_reports_rollback_required() {
-        let outcome = ManagementOutcome::failed_requires_rollback("installer failed");
-        assert_eq!(
-            outcome.rollback_state(),
-            &RollbackState::Required {
-                reason: "installer failed".into(),
-            }
-        );
-    }
-}
+#[path = "../tests/support/management.rs"]
+mod tests;

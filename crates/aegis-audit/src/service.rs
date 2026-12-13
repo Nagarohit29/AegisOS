@@ -110,6 +110,10 @@ unsafe extern "system" fn service_handler(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/service_controls.rs"]
+mod control_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         Arc, AtomicBool, Ordering, SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
