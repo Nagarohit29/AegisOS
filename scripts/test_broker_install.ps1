@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "broker_install_support.ps1")
+. (Join-Path $PSScriptRoot "audit_history_test_support.ps1")
 
 # Exercise validation without creating services, directories or permissions.
 function Assert-InstallRejection {
@@ -91,4 +92,13 @@ if ($env:GITHUB_ACTIONS -eq "true" -and $env:RUNNER_TEMP) {
         finally { [IO.Directory]::Delete($parent) }
     }
 }
+$first = [pscustomobject]@{ Sequence = 1; Journal = 'A'; ProtectedKeyHash = 'same' }
+$second = [pscustomobject]@{ Sequence = 2; Journal = 'AB'; ProtectedKeyHash = 'same' }
+Assert-TestAuditContinuity $first $second
+Assert-InstallRejection { Assert-TestAuditContinuity $first $first } 'Audit history*'
+$second.Journal = 'aB'
+Assert-InstallRejection { Assert-TestAuditContinuity $first $second } 'Audit history*'
+$second.Journal = 'AB'
+$second.ProtectedKeyHash = 'changed'
+Assert-InstallRejection { Assert-TestAuditContinuity $first $second } 'Audit history*'
 Write-Output "Broker installer validation passed."

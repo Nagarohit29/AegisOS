@@ -132,7 +132,9 @@ Native Windows verification is performed with Visual Studio 2022 and Windows SDK
 
 ### Gateway recovery and request parsing
 
-The installed-service CI job runs only on a disposable GitHub-hosted Windows machine. It installs a fresh manual-start audit service, verifies the executable against the default release build, runs the installed gateway smoke suite before and after a service restart, and stops the service. This job never installs the mutation broker. The separate console test below does not require installation.
+The installed-service CI job runs on a disposable GitHub-hosted Windows machine. It installs a fresh manual-start audit service, verifies the executable against the default release build and runs the gateway smoke suite before and after a service restart. With the service stopped, the job switches to the broker built from pinned revision `96be5ad`, then restores the saved current executable. Each version must pass the smoke suite and extend the same journal. The test checks the executable and backup hashes, program and data permissions, protected key, checkpoint and original journal bytes. It reopens the final history under the service identity before stopping the service.
+
+This is a compatibility test for a fresh, isolated installation. It refuses an existing service and never installs the mutation broker. The separate console test below does not require installation.
 
 On an isolated Windows host with release binaries and the default audit pipe free, run `./scripts/smoke_windows_stack.ps1 -CheckRecovery`. The test waits for HTTP 100 Continue, stops its own console broker while a read is pending, and requires HTTP 503 with no response data. It restarts the broker against the same journal, checks that the original gateway can serve another read, and verifies four committed audit records for the two successful reads. It never stops an installed service.
 

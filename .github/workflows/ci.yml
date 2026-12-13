@@ -143,27 +143,19 @@ jobs:
       - name: Build default release binaries
         run: cargo build --release --locked --bin aegis-audit-broker --bin aegis-agentd --bin aegisctl
 
-      - name: Verify a fresh service installation across restart
+      - name: Checkout the pre-service-refactor compatibility baseline
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 96be5ad91fd7632322f7a2cef49c15cf9f979204
+          path: target/previous
+          persist-credentials: false
+
+      - name: Build the pinned audit broker
+        run: cargo build --release --locked --manifest-path target/previous/Cargo.toml --target-dir target/previous-build -p aegis-audit --bin aegis-audit-broker
+
+      - name: Verify service restart, rollback and upgrade against one journal
         shell: pwsh
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'Service installation requires a disposable GitHub-hosted machine.'
-          }
-          ./scripts/install_audit_broker.ps1
-          try {
-            $installed = Join-Path $env:ProgramFiles 'AegisOS\AuditBroker\aegis-audit-broker.exe'
-            $release = Get-FileHash -LiteralPath 'target\release\aegis-audit-broker.exe'
-            if ((Get-FileHash -LiteralPath $installed).Hash -ne $release.Hash) {
-              throw 'Installed broker differs from the release build.'
-            }
-            ./scripts/manage_audit_broker.ps1 -Action Start
-            ./scripts/smoke_installed_broker.ps1
-            ./scripts/manage_audit_broker.ps1 -Action Restart
-            ./scripts/smoke_installed_broker.ps1
-          }
-          finally {
-            ./scripts/manage_audit_broker.ps1 -Action Stop
-          }
+        run: ./scripts/test_audit_upgrade.ps1
 
   security-audit:
     name: dependency audit
