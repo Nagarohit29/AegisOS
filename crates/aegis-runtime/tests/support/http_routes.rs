@@ -463,6 +463,79 @@ fn malformed_requests_are_refused_before_dispatch() {
 }
 
 #[test]
+fn every_single_byte_substitution_is_rejected_or_round_trips_as_a_typed_read() {
+    // A reproducible mutation corpus. Decode in memory only, never dispatch.
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let mut accepted = 0;
+    let mut rejected = 0;
+    for offset in 0..INFO.len() {
+        for byte in u8::MIN..=u8::MAX {
+            let mut body = INFO.as_bytes().to_vec();
+            body[offset] = byte;
+            let input = Full::new(Bytes::from(body));
+            match runtime.block_on(read_operation(input, INFO.len())) {
+                Ok((request, waited)) => {
+                    assert!(!waited);
+                    assert_eq!(
+                        request.operation,
+                        aegis_protocol::AgentOperation::SystemInfo
+                    );
+                    let encoded = serde_json::to_vec(&request).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<AgentRequest>(&encoded).unwrap(),
+                        request
+                    );
+                    accepted += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error, (StatusCode::BAD_REQUEST, "invalid_json"));
+                    rejected += 1;
+                }
+            }
+        }
+    }
+    assert!(accepted >= INFO.len() && rejected > accepted);
+    println!(
+        "body_mutations={} decoded={accepted} rejected={rejected}",
+        INFO.len() * 256
+    );
+}
+
+#[test]
+fn every_truncation_and_the_exact_body_size_limit_are_checked() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let read = |body: &[u8], length| {
+        runtime.block_on(read_operation(
+            Full::new(Bytes::copy_from_slice(body)),
+            length,
+        ))
+    };
+    for end in 0..INFO.len() {
+        let partial = &INFO.as_bytes()[..end];
+        assert_eq!(
+            read(partial, INFO.len()).unwrap_err(),
+            (StatusCode::BAD_REQUEST, "content_length_mismatch")
+        );
+        assert_eq!(
+            read(partial, end).unwrap_err(),
+            (StatusCode::BAD_REQUEST, "invalid_json")
+        );
+    }
+    let mut padded = INFO.as_bytes().to_vec();
+    padded.resize(MAX_BODY_BYTES + 1, b' ');
+    for length in [MAX_BODY_BYTES - 1, MAX_BODY_BYTES] {
+        assert_eq!(
+            read(&padded[..length], length).unwrap().0.request_id,
+            "read-1"
+        );
+    }
+    assert_eq!(
+        read(&padded, padded.len()).unwrap_err(),
+        (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")
+    );
+}
+
+#[test]
 fn rate_limits_apply_globally_and_per_agent_until_the_window_resets() {
     let gateway = Gateway::new();
     for key in ["__global__", gateway.agent.id.as_str()] {

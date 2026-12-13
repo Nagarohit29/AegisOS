@@ -93,6 +93,10 @@ jobs:
         shell: pwsh
         run: ./scripts/smoke_mutation_harness.ps1
 
+      - name: Verify gateway recovery after console broker interruption
+        shell: pwsh
+        run: ./scripts/smoke_windows_stack.ps1 -CheckRecovery
+
       - name: Run release benchmark
         shell: pwsh
         run: |

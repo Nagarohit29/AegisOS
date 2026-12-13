@@ -130,6 +130,12 @@ For a three-minute sustained run with ten isolated test agents against the insta
 
 Native Windows verification is performed with Visual Studio 2022 and Windows SDK 10.0.26100.0. The suite includes HMAC/checkpoint tamper tests, append-intent crash recovery, bounded segment rotation, Windows DPAPI and named-pipe integration with 80 concurrent append requests, gateway HTTP framing/authentication checks, and Windows adapter tests. `scripts\\smoke_windows_stack.ps1` runs the broker and gateway together in isolated temporary directories, then runs the live API smoke test. The smoke script supports --expected-system-status 200 and --expect-process-list for a Windows agent enrolled with both read-only capabilities; its defaults retain the Linux/WSL unsupported-platform check.
 
+### Gateway recovery and request parsing
+
+On an isolated Windows host with release binaries and the default audit pipe free, run `./scripts/smoke_windows_stack.ps1 -CheckRecovery`. The test waits for HTTP 100 Continue, stops its own console broker while a read is pending, and requires HTTP 503 with no response data. It restarts the broker against the same journal, checks that the original gateway can serve another read, and verifies four committed audit records for the two successful reads. It never stops an installed service.
+
+Run `cargo test --locked -p aegis-runtime --lib http_server::route_tests` for the in-process gateway suite. Its deterministic parser tests exercise every single-byte substitution and truncation of a sample read, mismatched lengths, and the 32 KiB body limit. Generated inputs are never sent to the live gateway.
+
 ### Gateway concurrency
 
 The gateway can read other requests while one client is still sending its headers or body. At 16 connections it waits for a slot before accepting another socket. Each accepted connection has a ten-second deadline. If reading an operation body had to wait, the gateway authenticates the same agent again and reloads its grants before dispatch. Each request counts once against the rate limits.
