@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+soak-timings = ["aegis-audit/soak-timings"]
+
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 aegis-audit = { path = "../aegis-audit" }

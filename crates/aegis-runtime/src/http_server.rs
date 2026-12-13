@@ -316,7 +316,21 @@ where
             AgentResponse::failure(unknown_id, "request_timeout"),
         );
     }
+    #[cfg(feature = "soak-timings")]
+    let dispatch = Instant::now();
     let result = plane.dispatch_with_session(session, agent_request);
+    #[cfg(feature = "soak-timings")]
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            io::stdout(),
+            "soak_route_us={} {}",
+            CONNECTION_TIMEOUT
+                .saturating_sub(deadline.saturating_duration_since(dispatch))
+                .as_micros(),
+            dispatch.elapsed().as_micros(),
+        );
+    }
     response(response_status(&result), result)
 }
 

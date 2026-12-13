@@ -142,6 +142,14 @@ The sweep sends 550 read-only system information requests per minute for six min
 
 Every successful reply must match its request ID. The isolated runner verifies the archive and expects two records per request, for 6,600 records in the sweep.
 
+### Windows soak timings
+
+CI builds the gateway and console broker with the optional `soak-timings` feature for the isolated soak. For a local run, use a test host with the default pipe free. Build with `cargo build --release --locked --features aegis-runtime/soak-timings --bin aegis-agentd --bin aegis-audit-broker` and run `./scripts/soak_windows_stack.ps1 -MeasureLatency`. Rebuild without the feature before using the binaries outside the test. The test keeps the normal workload, deadlines, archive verification and durability barriers.
+
+Client start lag measures delay from scheduled release to the start of HTTP work. HTTP latency includes waiting for acceptance. Gateway timing starts at socket acceptance. The dispatch measurement includes the two audit calls. Each pipe exchange includes broker storage time, including both checkpoint writes and the journal write. The summary shows the nested times for the same slowest dispatch, since independently computed percentiles can describe different requests. These elapsed times include any time the runner suspended a process.
+
+The timing build writes numeric samples to redirected test logs. The runner prints aggregate measurements and removes its temporary logs. A missing or inconsistent sample count fails the timed run. Normal builds omit the Rust timing output.
+
 ### Coverage
 
 On pull requests to `main` and pushes to `main`, the [Coverage workflow](.github/workflows/coverage.yml) runs the Windows Rust workspace tests and Python 3.13 unit tests under instrumentation. The job summary lists line coverage by file and language. The `windows-coverage` artifact contains the summary, both LCOV files and Python XML for 14 days.

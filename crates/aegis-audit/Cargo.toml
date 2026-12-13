@@ -9,6 +9,9 @@ rust-version.workspace = true
 name = "aegis-audit-broker"
 path = "src/main.rs"
 
+[features]
+soak-timings = []
+
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 serde.workspace = true

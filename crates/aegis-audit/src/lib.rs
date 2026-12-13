@@ -171,6 +171,8 @@ impl AuditStore {
     }
 
     pub fn append(&mut self, event: &AuditEvent) -> io::Result<()> {
+        #[cfg(feature = "soak-timings")]
+        let started = std::time::Instant::now();
         if self.head.pending.is_some() {
             self.recover_and_verify()?;
         }
@@ -216,7 +218,11 @@ impl AuditStore {
             record_len: bytes.len() as u64,
             mac: envelope.mac.clone(),
         });
+        #[cfg(feature = "soak-timings")]
+        let prepared = started.elapsed();
         self.persist_head()?;
+        #[cfg(feature = "soak-timings")]
+        let intended = started.elapsed();
         let pending_head = self.head.clone();
 
         let path = self.segment_path(self.head.segment_id);
@@ -229,6 +235,8 @@ impl AuditStore {
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(feature = "soak-timings")]
+        let recorded = started.elapsed();
 
         self.head.sequence = sequence;
         self.head.byte_offset = self
@@ -242,6 +250,17 @@ impl AuditStore {
             self.head = pending_head;
             return Err(error);
         }
+        // Only the isolated timing build emits durations. A diagnostic write
+        // must never change the result of an already committed append.
+        #[cfg(feature = "soak-timings")]
+        let _ = writeln!(
+            io::stdout(),
+            "soak_store_us={} {} {} {}",
+            prepared.as_micros(),
+            intended.saturating_sub(prepared).as_micros(),
+            recorded.saturating_sub(intended).as_micros(),
+            started.elapsed().saturating_sub(recorded).as_micros(),
+        );
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-param([switch]$ConcurrencySweep)
+param([switch]$ConcurrencySweep, [switch]$MeasureLatency)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
@@ -75,17 +75,25 @@ try {
         $resourceSamples | Export-Csv -NoClobber -LiteralPath $resourceCsv -NoTypeInformation -Encoding utf8
     }
     $soakSummary = Get-Content -LiteralPath $soakLog -Raw
-    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
-    Write-Host "soak_summary_validated=true expected_requests=$expectedRequests"
-
     $brokerProcess.Refresh()
     Stop-Process -InputObject $gatewayProcess -Force
     Stop-Process -InputObject $brokerProcess -Force
     Start-Sleep -Milliseconds 300
 
+    # Report numeric timings even if the client timed out. Preserve the
+    # original client and archive checks as the authority on success.
+    $timingExit = 0
+    if ($MeasureLatency) {
+        & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") $brokerLog $gatewayLog $expectedRequests
+        $timingExit = $LASTEXITCODE
+    }
+    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
+    Write-Host "soak_summary_validated=true expected_requests=$expectedRequests"
+
     $verification = & $brokerExe --verify --data-dir $auditDir 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Post-soak archive verification failed: $verification" }
     Assert-AegisSoakArchive $verification $expectedRequests
+    if ($timingExit -ne 0) { throw "Missing or inconsistent soak timing data." }
     $verification | ForEach-Object { Write-Host $_ }
 
     Show-AegisTestResources $resourceSamples.ToArray() $resourceCsv
