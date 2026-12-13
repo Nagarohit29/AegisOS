@@ -175,13 +175,49 @@ fn wait_for_continue(stream: &mut TcpStream) {
     assert_eq!(&bytes, EXPECTED);
 }
 
-fn finish_read(mut stream: TcpStream, request_id: &str) -> AgentResponse {
+fn finish_read(stream: TcpStream, request_id: &str) -> AgentResponse {
     let body = INFO.replace("read-1", request_id);
     assert_eq!(body.len(), INFO.len());
-    stream.write_all(body.as_bytes()).unwrap();
+    send_remainder(stream, body.as_bytes())
+}
+
+fn send_remainder(mut stream: TcpStream, bytes: &[u8]) -> AgentResponse {
+    stream.write_all(bytes).unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn fragmented_reads_survive_a_peer_disconnect_at_every_body_boundary() {
+    // Two admissions per split. Use a fresh fixture before reaching the rate limit.
+    let batch = usize::from(MAX_REQUESTS_PER_WINDOW) / 2;
+    for start in (1..INFO.len()).step_by(batch) {
+        with_listener(move |gateway, addr| {
+            for split in start..INFO.len().min(start + batch) {
+                let id = format!("ok-{split:03}");
+                let body = INFO.replace("read-1", &id);
+                assert_eq!(body.len(), INFO.len());
+                let mut reader = begin_read(addr, &gateway.agent.token);
+                wait_for_continue(&mut reader);
+                reader.write_all(&body.as_bytes()[..split]).unwrap();
+
+                let mut peer = begin_read(addr, &gateway.agent.token);
+                wait_for_continue(&mut peer);
+                peer.write_all(&INFO.as_bytes()[..split]).unwrap();
+                drop(peer);
+
+                let reply = send_remainder(reader, &body.as_bytes()[split..]);
+                assert_eq!(reply.request_id, id);
+                let mut events = gateway.audit.events.lock().unwrap();
+                assert_eq!(events.len(), 2, "split {split}");
+                assert!(events.iter().all(|event| event.request_id == id));
+                assert_eq!(events[0].phase, AuditPhase::Authorization);
+                assert_eq!(events[1].phase, AuditPhase::Execution);
+                events.clear();
+            }
+        });
+    }
 }
 
 #[test]
@@ -214,6 +250,54 @@ fn revocation_during_a_body_wait_prevents_dispatch() {
         let reply = finish_read(waiting, "read-1");
         assert!(reply.data.is_none());
         assert_eq!(reply.error.unwrap().code, "unauthorized");
+        assert!(gateway.audit.events.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn changed_grants_during_a_body_wait_are_enforced() {
+    with_listener(|gateway, addr| {
+        let mut waiting = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut waiting);
+        let store = AgentStore::load(&gateway.directory).unwrap();
+        let mut record = store.records()[0].clone();
+        record.capabilities = vec![Capability::ProcessListRead];
+        let path = gateway.directory.join(format!("{}.json", record.id));
+        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let reply = finish_read(waiting, "read-1");
+        assert_eq!(reply.status, ResponseStatus::Denied);
+        assert_eq!(reply.error.unwrap().code, "capability_not_granted");
+        assert!(reply.data.is_none());
+        let events = gateway.audit.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].phase, AuditPhase::Authorization);
+        assert_eq!(events[0].agent_id, gateway.agent.id);
+    });
+}
+
+#[test]
+fn a_pending_request_cannot_switch_agent_identity() {
+    with_listener(|gateway, addr| {
+        let mut waiting = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut waiting);
+        let mut store = AgentStore::load(&gateway.directory).unwrap();
+        let mut record = store.records()[0].clone();
+        assert!(store.revoke_agent(&gateway.agent.id).unwrap());
+        // Keep the test credential valid, but bind it to a different identity.
+        let first = if record.id.starts_with('a') { "b" } else { "a" };
+        record.id.replace_range(..1, first);
+        let path = gateway.directory.join(format!("{}.json", record.id));
+        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let fresh = AgentStore::load(&gateway.directory).unwrap();
+        assert_eq!(
+            fresh.authenticate(&gateway.agent.token).unwrap().id,
+            record.id
+        );
+
+        let reply = finish_read(waiting, "read-1");
+        assert_eq!(reply.error.unwrap().code, "unauthorized");
+        assert!(reply.data.is_none());
         assert!(gateway.audit.events.lock().unwrap().is_empty());
     });
 }
