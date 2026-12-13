@@ -2,6 +2,8 @@
 use super::*;
 use crate::agent_store::EnrolledAgent;
 use aegis_core::{AuditEvent, AuditPhase, Capability};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::{fs, path::PathBuf};
 
 const PORT: u16 = 37652;
@@ -9,13 +11,13 @@ const OPERATIONS: &str = "/v1/operations";
 const LOOKUP: &str = "/v1/approval-session";
 const INFO: &str = r#"{"api_version":1,"request_id":"read-1","operation":"system_info"}"#;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Audit {
-    events: Mutex<Vec<AuditEvent>>,
+    events: Arc<Mutex<Vec<AuditEvent>>>,
     fail_on: Option<AuditPhase>,
 }
 
-impl AuditSink for &Audit {
+impl AuditSink for Audit {
     fn append(&self, event: &AuditEvent) -> io::Result<()> {
         self.events.lock().unwrap().push(event.clone());
         if self.fail_on.as_ref() == Some(&event.phase) {
@@ -84,9 +86,10 @@ impl Gateway {
             request,
             PORT,
             &self.directory,
-            &self.audit,
+            self.audit.clone(),
             &self.session,
             &self.limits,
+            Instant::now() + CONNECTION_TIMEOUT,
         ));
         assert_eq!(response.status(), expected);
         assert_eq!(
@@ -122,6 +125,158 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.directory).unwrap();
     }
+}
+
+fn with_listener(check: impl FnOnce(Gateway, SocketAddr) + Send + 'static) {
+    let gateway = Gateway::new();
+    let runtime = Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let audit = gateway.audit.clone();
+        let server = tokio::spawn(serve_connections(
+            listener,
+            gateway.directory.clone(),
+            gateway.session.clone(),
+            move || audit.clone(),
+        ));
+        tokio::task::spawn_blocking(move || check(gateway, addr))
+            .await
+            .unwrap();
+        server.abort();
+    });
+}
+
+// HTTP 100 Continue lets the test pause after admission without guessing when
+// the server has handled the headers.
+fn begin_read(addr: SocketAddr, token: &str) -> TcpStream {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        stream,
+        "POST {OPERATIONS} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+        Content-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        INFO.len()
+    )
+    .unwrap();
+    stream
+}
+
+fn wait_for_continue(stream: &mut TcpStream) {
+    const EXPECTED: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut bytes = [0; EXPECTED.len()];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, EXPECTED);
+}
+
+fn finish_read(mut stream: TcpStream, request_id: &str) -> AgentResponse {
+    let body = INFO.replace("read-1", request_id);
+    assert_eq!(body.len(), INFO.len());
+    stream.write_all(body.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn a_ready_peer_can_finish_while_another_body_is_pending() {
+    with_listener(|gateway, addr| {
+        let mut waiting = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut waiting);
+        let mut ready = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut ready);
+        assert_eq!(finish_read(ready, "read-2").request_id, "read-2");
+        assert_eq!(gateway.audit.events.lock().unwrap().len(), 2);
+        assert_eq!(finish_read(waiting, "read-1").request_id, "read-1");
+        let events = gateway.audit.events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        for (id, pair) in ["read-2", "read-1"].iter().zip(events.chunks_exact(2)) {
+            assert!(pair.iter().all(|event| event.request_id == *id));
+            assert_eq!(pair[0].phase, AuditPhase::Authorization);
+            assert_eq!(pair[1].phase, AuditPhase::Execution);
+        }
+    });
+}
+
+#[test]
+fn revocation_during_a_body_wait_prevents_dispatch() {
+    with_listener(|gateway, addr| {
+        let mut waiting = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut waiting);
+        let mut store = AgentStore::load(&gateway.directory).unwrap();
+        assert!(store.revoke_agent(&gateway.agent.id).unwrap());
+        let reply = finish_read(waiting, "read-1");
+        assert!(reply.data.is_none());
+        assert_eq!(reply.error.unwrap().code, "unauthorized");
+        assert!(gateway.audit.events.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn admission_waits_at_capacity_and_resumes_after_disconnect() {
+    with_listener(|gateway, addr| {
+        let mut active = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut stream = begin_read(addr, &gateway.agent.token);
+            wait_for_continue(&mut stream);
+            active.push(stream);
+        }
+        let mut next = begin_read(addr, &gateway.agent.token);
+        next.set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let err = next.peek(&mut [0; 1]).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        drop(active.pop());
+        next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        wait_for_continue(&mut next);
+        assert_eq!(finish_read(next, "read-1").request_id, "read-1");
+        assert_eq!(gateway.audit.events.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn rate_budget_is_shared_across_connections_and_charged_once() {
+    with_listener(|gateway, addr| {
+        for _ in 0..MAX_REQUESTS_PER_WINDOW {
+            let mut stream = begin_read(addr, &gateway.agent.token);
+            wait_for_continue(&mut stream);
+            assert_eq!(finish_read(stream, "read-1").request_id, "read-1");
+        }
+        let mut limited = begin_read(addr, &gateway.agent.token);
+        let mut reply = String::new();
+        limited.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 429 "));
+        assert_eq!(
+            gateway.audit.events.lock().unwrap().len(),
+            usize::from(MAX_REQUESTS_PER_WINDOW) * 2
+        );
+    });
+}
+
+#[test]
+fn expired_requests_do_not_begin_dispatch() {
+    let gateway = Gateway::new();
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let reply = runtime.block_on(route_request(
+        gateway.request(INFO),
+        PORT,
+        &gateway.directory,
+        gateway.audit.clone(),
+        &gateway.session,
+        &gateway.limits,
+        Instant::now(),
+    ));
+    assert_eq!(reply.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(gateway.audit.events.lock().unwrap().is_empty());
 }
 
 #[test]

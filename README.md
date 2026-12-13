@@ -21,7 +21,7 @@ The gateway is a foreground process only. For local testing, the audit broker mu
 - The local named pipe is restricted to the configured interactive-user SID and SYSTEM, and explicitly rejects remote clients. Its protocol exposes append only.
 - If the broker is unavailable or audit persistence fails, the gateway fails closed and does not invoke the platform operation.
 - No arbitrary shell execution, process termination, or administrative operation is exposed. Filesystem mutation is not available through the default enrollment or installed-service path; the development coordinator only permits exact, user-approved, same-volume user-space transactions.
-- The gateway binds to IPv4 loopback only, uses a Tokio current-thread runtime, dispatches one connection at a time, rejects browser Origin headers, validates Host, limits request bodies, and applies per-agent/global rate limits.
+- The gateway binds to IPv4 loopback only. It handles up to 16 connections on a Tokio current-thread runtime, rejects browser Origin headers, validates Host, limits request bodies, and shares per-agent and global rate limits across connections.
 - Remote access remains disabled.
 - The audit broker service is installed but configured for Manual startup. The gateway itself remains foreground-only; no automatic startup task or automatic service startup is configured.
 
@@ -131,6 +131,10 @@ For a three-minute sustained run with ten isolated test agents against the insta
 Native Windows verification is performed with Visual Studio 2022 and Windows SDK 10.0.26100.0. The suite includes HMAC/checkpoint tamper tests, append-intent crash recovery, bounded segment rotation, Windows DPAPI and named-pipe integration with 80 concurrent append requests, gateway HTTP framing/authentication checks, and Windows adapter tests. `scripts\\smoke_windows_stack.ps1` runs the broker and gateway together in isolated temporary directories, then runs the live API smoke test. The smoke script supports --expected-system-status 200 and --expect-process-list for a Windows agent enrolled with both read-only capabilities; its defaults retain the Linux/WSL unsupported-platform check.
 
 ### Gateway concurrency
+
+The gateway can read other requests while one client is still sending its headers or body. At 16 connections it waits for a slot before accepting another socket. Each accepted connection has a ten-second deadline. If reading an operation body had to wait, the gateway authenticates the same agent again and reloads its grants before dispatch. Each request counts once against the rate limits.
+
+Ready requests can finish before earlier arrivals. The gateway still runs one audited operation at a time, keeping authorization, execution and completion together. It checks the deadline before starting that work. A synchronous operation already in progress can delay other requests and timer processing.
 
 On an isolated Windows host with release binaries and the default audit pipe free, run `./scripts/soak_windows_stack.ps1 -ConcurrencySweep`. The runner refuses to start if the installed broker owns that pipe. The standard CI run remains three minutes at 450 requests per minute.
 
