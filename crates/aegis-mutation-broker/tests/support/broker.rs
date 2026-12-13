@@ -84,6 +84,21 @@ fn staged_and_quarantined_plans_require_the_matching_artifact() {
         } else {
             item.plan.staged_artifact_path = Some(root.join("staged"));
         }
+        if action == FilesystemMutationAction::Replace {
+            item.plan_digest = plan_digest(&item.plan).unwrap();
+            assert_eq!(
+                broker.authorize(&item, &peer, 1_000),
+                Err(BrokerError::InvalidRequest)
+            );
+            item.plan.expected_destination = Some(aegis_core::MutationPathIdentity {
+                volume_serial: 1,
+                file_index: 2,
+                byte_length: 3,
+                is_directory: false,
+                is_reparse: false,
+                readonly: false,
+            });
+        }
         item.plan_digest = plan_digest(&item.plan).unwrap();
         assert_eq!(
             broker.authorize(&item, &peer, 1_000).unwrap().plan,

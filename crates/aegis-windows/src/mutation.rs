@@ -1,6 +1,5 @@
 use aegis_core::{FilesystemMutationAction, MutationPathIdentity, MutationPlan, MutationPlatform};
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -187,12 +186,6 @@ impl WindowsMutationAdapter {
         }
         Ok(staged)
     }
-
-    fn finish_staged(&self, plan: &MutationPlan) {
-        if let Some(staged) = plan.staged_artifact_path.as_deref() {
-            let _ = fs::remove_file(staged);
-        }
-    }
 }
 
 impl MutationPlatform for WindowsMutationAdapter {
@@ -224,9 +217,7 @@ impl MutationPlatform for WindowsMutationAdapter {
             Some(&destination_parent_observation.identity),
             None,
             false,
-        )?;
-        self.finish_staged(plan);
-        Ok(())
+        )
     }
 
     fn replace(&self, plan: &MutationPlan) -> Result<(), Self::Error> {
@@ -239,11 +230,11 @@ impl MutationPlatform for WindowsMutationAdapter {
             .as_deref()
             .ok_or_else(|| error("destination_required"))?;
         let destination_parent_observation = self.require_parent(destination)?;
-        let existing = self.require_existing(
-            destination,
-            plan.expected_destination.as_ref(),
-            "destination_missing",
-        )?;
+        let approved = plan
+            .expected_destination
+            .as_ref()
+            .ok_or_else(|| error("destination_identity_required"))?;
+        let existing = self.require_existing(destination, Some(approved), "destination_missing")?;
         if existing.identity.readonly {
             return Err(error("readonly_denied"));
         }
@@ -260,11 +251,9 @@ impl MutationPlatform for WindowsMutationAdapter {
             destination_name,
             Some(&staged.identity),
             Some(&destination_parent_observation.identity),
-            Some(&existing.identity),
+            Some(approved),
             true,
-        )?;
-        self.finish_staged(plan);
-        Ok(())
+        )
     }
 
     fn move_same_volume(&self, plan: &MutationPlan) -> Result<(), Self::Error> {
@@ -809,6 +798,17 @@ mod tests {
             staged_artifact_path: Some(staged.clone()),
             quarantine_path: None,
         };
+        let unbound = MutationPlan {
+            expected_destination: None,
+            ..plan.clone()
+        };
+        assert_eq!(
+            adapter.replace(&unbound).unwrap_err().code,
+            "destination_identity_required"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert_eq!(fs::read(&staged).unwrap(), b"new");
+
         adapter.replace(&plan).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert!(!staged.exists());
@@ -816,7 +816,7 @@ mod tests {
         fs::write(&destination, b"changed after preview").unwrap();
         let staged_again = write_file(&root, "replacement-again.payload", b"must not commit");
         let conflict = MutationPlan {
-            staged_artifact_path: Some(staged_again),
+            staged_artifact_path: Some(staged_again.clone()),
             expected_destination: Some(identity(&adapter, &destination)),
             ..plan
         };
@@ -825,6 +825,37 @@ mod tests {
             adapter.replace(&conflict).unwrap_err().code,
             "identity_changed"
         );
+        assert_eq!(fs::read(&destination).unwrap(), b"changed again");
+        assert_eq!(fs::read(&staged_again).unwrap(), b"must not commit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_preserves_readonly_destination_and_staging() {
+        let root = temp_dir("replace-readonly");
+        fs::create_dir_all(&root).unwrap();
+        let destination = write_file(&root, "original.txt", b"original");
+        let staged = write_file(&root, "new.payload", b"replacement");
+        let original = fs::metadata(&destination).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&destination, readonly).unwrap();
+        let adapter = WindowsMutationAdapter::new();
+        let plan = MutationPlan {
+            action: FilesystemMutationAction::Replace,
+            approved_root: root.clone(),
+            source_path: None,
+            destination_path: Some(destination.clone()),
+            expected_source: None,
+            expected_destination: Some(identity(&adapter, &destination)),
+            staged_artifact_path: Some(staged.clone()),
+            quarantine_path: None,
+        };
+        let result = adapter.replace(&plan);
+        fs::set_permissions(&destination, original).unwrap();
+        assert_eq!(result.unwrap_err().code, "readonly_denied");
+        assert_eq!(fs::read(destination).unwrap(), b"original");
+        assert_eq!(fs::read(staged).unwrap(), b"replacement");
         fs::remove_dir_all(root).unwrap();
     }
 
