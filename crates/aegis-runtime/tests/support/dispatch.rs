@@ -214,6 +214,106 @@ fn malformed_file_operations_report_the_protocol_error_before_policy() {
 }
 
 #[test]
+fn replacement_requires_a_complete_existing_destination_identity() {
+    let valid = serde_json::json!({
+        "exists": true, "volume_serial": u32::MAX, "file_index": 42,
+        "size_bytes": 5, "is_directory": false, "readonly": false
+    });
+    let reject = |value: Option<&str>| {
+        assert_eq!(
+            approved_replacement_destination(value).unwrap_err().code,
+            "approval_binding_mismatch"
+        );
+    };
+    reject(None);
+    reject(Some("invalid"));
+    for (field, invalid) in [
+        ("exists", Value::Bool(false)),
+        ("volume_serial", Value::from(u64::from(u32::MAX) + 1)),
+        ("file_index", Value::Null),
+        ("size_bytes", Value::Null),
+        ("is_directory", Value::Null),
+        ("readonly", Value::Null),
+    ] {
+        let mut identity = valid.clone();
+        identity[field] = invalid;
+        reject(Some(&identity.to_string()));
+    }
+    let approved = approved_replacement_destination(Some(&valid.to_string())).unwrap();
+    assert_eq!(approved.volume_serial, u32::MAX);
+    assert_eq!(approved.file_index, 42);
+    assert_eq!(approved.byte_length, 5);
+}
+
+#[test]
+fn unbound_replacement_stops_before_intent_or_session_consumption() {
+    let dir = Fixture::new();
+    let source = dir.0.join("input.txt");
+    let destination = dir.0.join("output.txt");
+    fs::write(&source, b"input").unwrap();
+    fs::write(&destination, b"output").unwrap();
+    let sid = crate::local_control::current_process_sid()
+        .unwrap_or_else(|_| "S-1-5-21-1-2-3-4".to_owned());
+    let binding = crate::approval_store::ApprovalBinding {
+        agent_id: "agent".into(),
+        user_sid: sid.clone(),
+        plan_hash: "a".repeat(64),
+        action: "replace".into(),
+        source_path: Some(source.display().to_string()),
+        destination_path: Some(destination.display().to_string()),
+        source_identity: None,
+        destination_identity: None,
+        staged_artifact_id: Some("test-artifact".into()),
+        staged_artifact_hash: Some("b".repeat(64)),
+        staged_artifact_len: Some(5),
+        conflict: None,
+        approval_level: "user".into(),
+        scope: crate::approval_store::ApprovalScope::ApprovedRoots,
+        protected_os: false,
+    };
+    let approvals = dir.0.join("approvals");
+    let now = now_unix_ms();
+    let issued = crate::approval_store::ApprovalStore::load(&approvals)
+        .unwrap()
+        .issue_persisted(binding.clone(), now, 60_000)
+        .unwrap();
+    let sessions = Arc::new(MutationSessionStore::new(&approvals, &sid).unwrap());
+    let session = sessions
+        .activate(&issued.id, &issued.secret, &binding, now + 1)
+        .unwrap();
+    let mut plane = ControlPlane::with_mutation_execution(
+        PolicyEngine::new(),
+        Audit::default(),
+        MinimalPlatform,
+        sessions.clone(),
+        Arc::new(MutationRuntime::new(dir.0.join("runtime")).unwrap()),
+    );
+    plane
+        .register_agent("agent".into(), dir.policy(&[Capability::FileMutation]))
+        .unwrap();
+    let item = request(AgentOperation::FilesystemMutation {
+        action: FilesystemMutationAction::Replace,
+        source: binding.source_path,
+        destination: binding.destination_path,
+        session_id: Some(session.id.as_str().into()),
+        staged_artifact_id: binding.staged_artifact_id,
+    });
+    assert_error(
+        plane.dispatch("agent".into(), item),
+        "approval_binding_mismatch",
+    );
+    assert!(sessions.binding_for(&session.id, now_unix_ms()).is_ok());
+    let events = plane.audit.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.outcome.as_deref() == Some("mutation_intent"))
+    );
+    assert_eq!(fs::read(source).unwrap(), b"input");
+    assert_eq!(fs::read(destination).unwrap(), b"output");
+}
+
+#[test]
 fn registering_sessions_does_not_enable_mutations_and_revocation_is_immediate() {
     let dir = Fixture::new();
     let sessions = MutationSessionStore::new(dir.0.join("approvals"), "S-1-5-21-100").unwrap();
@@ -234,6 +334,18 @@ fn registering_sessions_does_not_enable_mutations_and_revocation_is_immediate() 
     );
     let path = dir.0.join("example.txt");
     fs::write(&path, b"unchanged").unwrap();
+    let replacement = dir.0.join("replacement.txt");
+    fs::write(&replacement, b"replacement").unwrap();
+    let replace = request(AgentOperation::FilesystemMutation {
+        action: FilesystemMutationAction::Replace,
+        source: Some(replacement.display().to_string()),
+        destination: Some(path.display().to_string()),
+        session_id: Some("test-session".into()),
+        staged_artifact_id: Some("test-artifact".into()),
+    });
+    assert_error(plane.dispatch("agent".into(), replace), "mutation_disabled");
+    assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+    assert_eq!(fs::read(replacement).unwrap(), b"replacement");
     let item = request(AgentOperation::FilesystemMutation {
         action: FilesystemMutationAction::Delete,
         source: Some(path.display().to_string()),

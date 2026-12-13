@@ -474,6 +474,23 @@ impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
             destination.as_deref(),
             staged_artifact_id.as_deref(),
         )?;
+        let expected_source = if matches!(
+            action,
+            FilesystemMutationAction::Replace
+                | FilesystemMutationAction::Move
+                | FilesystemMutationAction::Delete
+        ) {
+            decode_bound_identity(binding.approval_binding.source_identity.as_deref())?
+        } else {
+            None
+        };
+        let expected_destination = if action == FilesystemMutationAction::Replace {
+            Some(approved_replacement_destination(
+                binding.approval_binding.destination_identity.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
         let transaction_id = mutation_transaction_id(request_id);
         let source_identity = binding.approval_binding.source_identity.clone();
@@ -582,21 +599,6 @@ impl<P: ReadOnlyPlatform, A: AuditSink> ControlPlane<P, A> {
                 code: "mutation_recovery_needed",
             })?;
 
-        let expected_source = if matches!(
-            action,
-            FilesystemMutationAction::Replace
-                | FilesystemMutationAction::Move
-                | FilesystemMutationAction::Delete
-        ) {
-            decode_bound_identity(binding.approval_binding.source_identity.as_deref())?
-        } else {
-            None
-        };
-        let expected_destination = if matches!(action, FilesystemMutationAction::Replace) {
-            decode_bound_identity(binding.approval_binding.destination_identity.as_deref())?
-        } else {
-            None
-        };
         let plan = MutationPlan {
             action,
             approved_root,
@@ -732,6 +734,14 @@ fn validate_mutation_binding(
     Ok(())
 }
 
+fn approved_replacement_destination(
+    value: Option<&str>,
+) -> Result<MutationPathIdentity, PlatformError> {
+    decode_bound_identity(value)?.ok_or(PlatformError {
+        code: "approval_binding_mismatch",
+    })
+}
+
 fn decode_bound_identity(
     value: Option<&str>,
 ) -> Result<Option<MutationPathIdentity>, PlatformError> {
@@ -752,9 +762,10 @@ fn decode_bound_identity(
         volume_serial: parsed
             .get("volume_serial")
             .and_then(Value::as_u64)
+            .and_then(|serial| u32::try_from(serial).ok())
             .ok_or(PlatformError {
                 code: "approval_binding_mismatch",
-            })? as u32,
+            })?,
         file_index: parsed
             .get("file_index")
             .and_then(Value::as_u64)
@@ -770,12 +781,16 @@ fn decode_bound_identity(
         is_directory: parsed
             .get("is_directory")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .ok_or(PlatformError {
+                code: "approval_binding_mismatch",
+            })?,
         is_reparse: false,
         readonly: parsed
             .get("readonly")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .ok_or(PlatformError {
+                code: "approval_binding_mismatch",
+            })?,
     }))
 }
 

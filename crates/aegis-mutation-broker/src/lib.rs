@@ -449,6 +449,8 @@ fn plan_shape_is_valid(plan: &MutationPlan) -> bool {
         FilesystemMutationAction::Create | FilesystemMutationAction::Replace => {
             plan.source_path.is_none()
                 && plan.destination_path.is_some()
+                && (plan.action != FilesystemMutationAction::Replace
+                    || plan.expected_destination.is_some())
                 && plan.staged_artifact_path.is_some()
                 && plan.quarantine_path.is_none()
         }
