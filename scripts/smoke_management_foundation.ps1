@@ -11,13 +11,9 @@ if (-not (Test-Path -LiteralPath $cargo)) {
 
 Push-Location $repoRoot
 try {
-    & $cargo test -p aegis-runtime package_management -- --nocapture
+    & $cargo test --locked -p aegis-runtime --lib -- package_management management::tests:: --nocapture
     if ($LASTEXITCODE -ne 0) {
-        throw "Package-plan refusal tests failed with exit code $LASTEXITCODE"
-    }
-    & $cargo test -p aegis-runtime failed_install -- --nocapture
-    if ($LASTEXITCODE -ne 0) {
-        throw "Management rollback-state test failed with exit code $LASTEXITCODE"
+        throw "Package and management tests failed with exit code $LASTEXITCODE"
     }
 }
 finally {
