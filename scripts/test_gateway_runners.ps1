@@ -73,6 +73,26 @@ foreach ($case in $diagnostics) {
     throw "Failed soak accepted."
 }
 
+$verified = 'audit_archive_verified=true'
+Assert-AegisSoakArchive @($verified, 'committed_sequence=2700', 'active_segment=3') 1350
+Assert-AegisSoakArchive @($verified, 'committed_sequence=6600', 'active_segment=7') 3300
+$archiveCases = @(
+    @($verified, 'committed_sequence=2699'),
+    @($verified, 'committed_sequence=2701'),
+    @($verified, 'active_segment=3'),
+    @('audit_archive_verified=false', 'committed_sequence=2700'),
+    @($verified, $verified, 'committed_sequence=2700'),
+    @($verified, 'committed_sequence=2700', 'committed_sequence=2700')
+)
+foreach ($archive in $archiveCases) {
+    try { Assert-AegisSoakArchive $archive 1350 }
+    catch {
+        if ($_.Exception.Message -notlike 'Expected a verified soak archive*') { throw }
+        continue
+    }
+    throw "Invalid soak archive accepted."
+}
+
 # Read the duration validator without invoking the installed-service runner.
 $runner = Get-Command (Join-Path $PSScriptRoot 'soak_installed_broker.ps1')
 $validator = @($runner.Parameters['DurationSeconds'].Attributes |

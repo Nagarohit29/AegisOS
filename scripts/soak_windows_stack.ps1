@@ -1,3 +1,5 @@
+param([switch]$ConcurrencySweep)
+
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -7,6 +9,15 @@ $soakScript = Join-Path $PSScriptRoot "soak_local_api.py"
 $pythonCommand = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $python = if ($pythonCommand) { $pythonCommand.Source } else { Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe" }
 $port = 37652
+$minutes = 3
+$requestsPerAgent = 45
+$burstArguments = ""
+if ($ConcurrencySweep) {
+    $minutes = 6
+    $requestsPerAgent = 55
+    $burstArguments = " --burst-sizes 1 5 10 10 5 1"
+}
+$expectedRequests = 10 * $minutes * $requestsPerAgent
 $testRoot = $null
 $originalLocalAppData = $env:LOCALAPPDATA
 $brokerProcess = $null
@@ -38,7 +49,7 @@ try {
     $gatewayProcess = Start-Process -FilePath $gatewayExe -ArgumentList "--port $port" -PassThru -WindowStyle Hidden -RedirectStandardOutput $gatewayLog -RedirectStandardError $gatewayErrorLog
     Wait-AegisTestGateway $gatewayProcess $port
     Assert-GatewayTestListener $gatewayProcess $port
-    $pythonArguments = '-E -s -B "{0}" --duration-seconds 180 --requests-per-agent-per-minute 45 --workers 16' -f $soakScript
+    $pythonArguments = '-E -s -B "{0}" --duration-seconds {1} --requests-per-agent-per-minute {2} --workers 16{3}' -f $soakScript, ($minutes * 60), $requestsPerAgent, $burstArguments
     $soakProcess = Invoke-AegisTestClient {
         Start-Process -FilePath $python -ArgumentList $pythonArguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $soakLog -RedirectStandardError $soakErrorLog
     }
@@ -64,8 +75,8 @@ try {
         $resourceSamples | Export-Csv -NoClobber -LiteralPath $resourceCsv -NoTypeInformation -Encoding utf8
     }
     $soakSummary = Get-Content -LiteralPath $soakLog -Raw
-    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary 1350
-    Write-Host "soak_summary_validated=true expected_requests=1350"
+    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
+    Write-Host "soak_summary_validated=true expected_requests=$expectedRequests"
 
     $brokerProcess.Refresh()
     Stop-Process -InputObject $gatewayProcess -Force
@@ -74,11 +85,12 @@ try {
 
     $verification = & $brokerExe --verify --data-dir $auditDir 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Post-soak archive verification failed: $verification" }
+    Assert-AegisSoakArchive $verification $expectedRequests
     $verification | ForEach-Object { Write-Host $_ }
 
     Show-AegisTestResources $resourceSamples.ToArray() $resourceCsv
     Get-Content -LiteralPath $soakLog
-    Write-Host "AegisOS 3-minute broker/gateway soak passed."
+    Write-Host "AegisOS $minutes-minute broker/gateway soak passed."
 }
 finally {
     if ($soakProcess -and -not $soakProcess.HasExited) { Stop-Process -InputObject $soakProcess -Force -ErrorAction SilentlyContinue }
