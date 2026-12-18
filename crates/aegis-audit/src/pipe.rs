@@ -30,7 +30,6 @@ pub const LOCAL_CLIENT_ACCESS: u32 = {
 const PROTOCOL_VERSION: u8 = 1;
 #[cfg(windows)]
 const MAX_FRAME_BYTES: usize = 64 * 1024;
-#[cfg(windows)]
 const IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(windows)]
 const ACK_BYTE: u8 = 0xA5;
@@ -80,26 +79,38 @@ struct AppendResponse {
 pub struct BrokerAuditClient {
     #[cfg(windows)]
     pipe_name: String,
+    #[cfg(windows)]
+    connect_timeout: std::time::Duration,
 }
 
 impl BrokerAuditClient {
     pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self::with_connect_timeout(pipe_name, IO_DEADLINE)
+    }
+
+    /// Limit retries while opening a missing or busy pipe. This never
+    /// resends an append or changes how an acknowledgement is validated.
+    pub fn with_connect_timeout(
+        pipe_name: impl Into<String>,
+        timeout: std::time::Duration,
+    ) -> Self {
         #[cfg(windows)]
         {
             Self {
                 pipe_name: pipe_name.into(),
+                connect_timeout: timeout.min(IO_DEADLINE),
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = pipe_name.into();
+            let _ = (pipe_name, timeout);
             Self {}
         }
     }
 
     #[cfg(windows)]
     pub fn check_available(&self) -> io::Result<()> {
-        let _pipe = connect_pipe(&self.pipe_name)?;
+        let _pipe = connect_pipe(&self.pipe_name, self.connect_timeout)?;
         Ok(())
     }
 
@@ -115,7 +126,7 @@ impl BrokerAuditClient {
     fn append_over_pipe(&self, event: &AuditEvent) -> io::Result<()> {
         #[cfg(feature = "soak-timings")]
         let started = std::time::Instant::now();
-        let mut pipe = connect_pipe(&self.pipe_name)?;
+        let mut pipe = connect_pipe(&self.pipe_name, self.connect_timeout)?;
         #[cfg(feature = "soak-timings")]
         let connected = started.elapsed();
         let request = serde_json::to_vec(&AppendRequest {
@@ -183,24 +194,31 @@ impl AuditSink for BrokerAuditClient {
 }
 
 #[cfg(windows)]
-fn connect_pipe(name: &str) -> io::Result<std::fs::File> {
+fn connect_pipe(name: &str, timeout: std::time::Duration) -> io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
     if name.starts_with(LOCAL_PREFIX) {
         options.access_mode(LOCAL_CLIENT_ACCESS);
     }
-    let deadline = std::time::Instant::now() + IO_DEADLINE;
+    let deadline = std::time::Instant::now() + timeout;
     let mut retry = PipeBackoff::new(10);
     loop {
         match options.open(name) {
             Ok(file) => return Ok(file),
             Err(error)
-                if matches!(error.raw_os_error(), Some(2 | 231))
-                    && std::time::Instant::now() < deadline =>
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                ) =>
             {
-                std::thread::sleep(retry.next_delay());
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(retry.next_delay().min(remaining));
             }
             Err(error) => return Err(error),
         }

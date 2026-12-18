@@ -77,7 +77,7 @@ try {
         $verification = & $brokerExe --verify --data-dir $auditDir
         if ($LASTEXITCODE -ne 0) { throw "Recovery archive verification failed." }
         Assert-AegisSoakArchive $verification 2
-        Write-Host "Recovery passed: interrupted read returned 503, same gateway resumed, four audit records verified."
+        Write-Host "Recovery passed. Ten interrupted reads returned data-free 503 replies within three seconds. The same gateway resumed and four audit records verified."
         return
     }
     Invoke-AegisTestSmoke $gatewayProcess $port $python $smokeScript

@@ -162,6 +162,14 @@ fn stalled_frame_expires_and_the_next_append_is_durable() {
     // the broker's read deadline can free the instance for the next client.
     stalled.write_all(&[1]).unwrap();
     thread::sleep(Duration::from_secs(1));
+    // A gateway request must fail while the only instance is occupied.
+    // A regular client can still wait for the stalled frame to expire.
+    let bounded = BrokerAuditClient::with_connect_timeout(
+        broker.pipe_name.clone(),
+        Duration::from_millis(100),
+    );
+    let failure = bounded.append(&event("busy".into())).unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(ERROR_PIPE_BUSY as i32));
     let client = BrokerAuditClient::new(broker.pipe_name.clone());
     client.append(&event("after-timeout".into())).unwrap();
     drop(stalled);

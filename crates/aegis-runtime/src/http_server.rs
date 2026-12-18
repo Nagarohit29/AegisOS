@@ -27,6 +27,10 @@ use tokio::time::timeout_at;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_HEADER_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 16;
+// Dispatch is serial. During an outage the default five-second pipe retry
+// window would block other replies. Allow a short handoff per request and
+// keep the full startup readiness check.
+const AUDIT_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUESTS_PER_WINDOW: u16 = 60;
@@ -66,7 +70,7 @@ pub fn serve_local(port: u16) -> io::Result<()> {
         println!("Loopback only; remote connections are not accepted. Press Ctrl+C to stop.");
 
         serve_connections(listener, store_directory, gateway_session, || {
-            BrokerAuditClient::new(DEFAULT_PIPE_NAME)
+            BrokerAuditClient::with_connect_timeout(DEFAULT_PIPE_NAME, AUDIT_CONNECT_TIMEOUT)
         })
         .await
     })
