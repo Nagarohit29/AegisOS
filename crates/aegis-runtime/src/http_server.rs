@@ -39,19 +39,20 @@ pub const DEFAULT_LOCAL_PORT: u16 = 37_651;
 
 #[derive(Clone)]
 struct GatewaySession {
+    dispatch: Arc<tokio::sync::Mutex<()>>,
     sid: String,
     session_id: u32,
 }
 
-/// Start a foreground, single-runtime-thread, loopback-only server. The async
-/// listener blocks without polling; no service or auto-start configuration is
-/// installed and no LAN interface is opened.
+/// Start a foreground loopback server. A single async thread handles network
+/// traffic. One blocking dispatch at a time can access the audit broker.
 pub fn serve_local(port: u16) -> io::Result<()> {
     let store_directory = AgentStore::default_directory()?;
     let _store = AgentStore::load(&store_directory)?;
     // A read-only gateway must never consume an approval, even from an older
     // client. Leave both the local activation pipe and approval store unopened.
     let gateway_session = GatewaySession {
+        dispatch: Arc::default(),
         sid: local_control::current_process_sid()?,
         session_id: local_control::current_process_session_id()?,
     };
@@ -249,7 +250,7 @@ async fn route_request<B>(
     request: Request<B>,
     port: u16,
     store_directory: &Path,
-    audit: impl AuditSink,
+    audit: impl AuditSink + 'static,
     gateway_session: &GatewaySession,
     rate_limiter: &Arc<Mutex<RateLimiter>>,
     deadline: Instant,
@@ -349,8 +350,8 @@ where
         );
     };
 
-    let (mut agent_store, agent_id) = match authenticate(store_directory, token) {
-        Ok(verified) => verified,
+    let agent_id = match authenticate(store_directory, token) {
+        Ok((_, id)) => id,
         Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
     };
     if !rate_limiter
@@ -374,27 +375,61 @@ where
     }
 
     let length = content_length.expect("operation requests have a content length");
-    let (agent_request, waited) = match read_operation(body, length).await {
+    let agent_request = match read_operation(body, length).await {
         Ok(operation) => operation,
         Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
     };
 
-    // A pending body can outlive the credential or its grants. Refresh the
-    // policy snapshot without charging either rate limit a second time.
-    if waited {
-        match authenticate(store_directory, token) {
-            Ok((fresh, id)) if id == agent_id => agent_store = fresh,
-            Ok(_) => {
-                return response(
-                    StatusCode::UNAUTHORIZED,
-                    AgentResponse::failure(unknown_id, "unauthorized"),
-                );
-            }
-            Err((status, code)) => {
-                return response(status, AgentResponse::failure(unknown_id, code));
-            }
+    // Wait asynchronously so a slow journal cannot stall socket I/O. Await
+    // the slot before spawning so there is at most one blocking job, even if
+    // a connection times out while that job is completing its audit pair.
+    let slot = Arc::clone(&gateway_session.dispatch).lock_owned().await;
+    let directory = store_directory.to_owned();
+    let token = zeroize::Zeroizing::new(token.to_owned());
+    let gateway = gateway_session.clone();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        dispatch_read(
+            &directory,
+            &token,
+            agent_id,
+            agent_request,
+            audit,
+            &gateway,
+            deadline,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            AgentResponse::failure(unknown_id, "dispatch_unavailable"),
+        )
+    })
+}
+
+fn dispatch_read(
+    directory: &Path,
+    token: &str,
+    agent_id: String,
+    agent_request: AgentRequest,
+    audit: impl AuditSink,
+    gateway_session: &GatewaySession,
+    deadline: Instant,
+) -> Response<Full<Bytes>> {
+    let unknown_id = "unknown";
+    // Every read may wait for a body, another dispatch or a worker. Check
+    // the same agent's current grants without charging either limit twice.
+    let agent_store = match authenticate(directory, token) {
+        Ok((fresh, id)) if id == agent_id => fresh,
+        Ok(_) => {
+            return response(
+                StatusCode::UNAUTHORIZED,
+                AgentResponse::failure(unknown_id, "unauthorized"),
+            );
         }
-    }
+        Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
+    };
     let policy = match agent_store.policy_engine() {
         Ok(policy) => policy,
         Err(_) => {
@@ -419,9 +454,7 @@ where
             );
         }
     };
-    // A different synchronous operation may have delayed the timer. Do not
-    // start late work. Dispatch stays synchronous on the current-thread runtime
-    // so the gateway cannot interleave another operation's audit events.
+    // The worker may start late. Never begin an expired dispatch.
     if Instant::now() >= deadline {
         return response(
             StatusCode::REQUEST_TIMEOUT,
@@ -462,27 +495,20 @@ fn authenticate(
 async fn read_operation<B>(
     body: B,
     length: usize,
-) -> Result<(AgentRequest, bool), (StatusCode, &'static str)>
+) -> Result<AgentRequest, (StatusCode, &'static str)>
 where
     B: Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut read = std::pin::pin!(Limited::new(body, MAX_BODY_BYTES).collect());
-    let mut waited = false;
-    let bytes = std::future::poll_fn(|cx| {
-        let result = read.as_mut().poll(cx);
-        waited |= result.is_pending();
-        result
-    })
-    .await
-    .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))?
-    .to_bytes();
+    let bytes = Limited::new(body, MAX_BODY_BYTES)
+        .collect()
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"))?
+        .to_bytes();
     if bytes.len() != length {
         return Err((StatusCode::BAD_REQUEST, "content_length_mismatch"));
     }
-    let request =
-        serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "invalid_json"))?;
-    Ok((request, waited))
+    serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "invalid_json"))
 }
 
 fn response_status(result: &AgentResponse) -> StatusCode {

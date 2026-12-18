@@ -54,6 +54,7 @@ impl Gateway {
             agent,
             limits: Arc::default(),
             session: GatewaySession {
+                dispatch: Arc::default(),
                 sid: "S-1-5-21-100".into(),
                 session_id: 1,
             },
@@ -271,6 +272,77 @@ fn a_ready_peer_can_finish_while_another_body_is_pending() {
             assert_eq!(pair[1].phase, AuditPhase::Execution);
         }
     });
+}
+
+#[test]
+fn blocked_audit_allows_socket_io_without_interleaving_dispatches() {
+    with_listener(|gateway, addr| {
+        // Park the first worker on its authorization append.
+        let hold = gateway.audit.events.lock().unwrap();
+        let mut first = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut first);
+        first.write_all(INFO.as_bytes()).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while gateway.session.dispatch.try_lock().is_ok() {
+            assert!(Instant::now() < end, "first request never entered dispatch");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Another peer must receive 100 Continue while the first audit
+        // is blocked, and an unauthenticated peer must receive its denial.
+        let mut second = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut second);
+        second
+            .write_all(INFO.replace("read-1", "read-2").as_bytes())
+            .unwrap();
+        let mut denied = begin_read(addr, "invalid");
+        let mut reply = String::new();
+        denied.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 401 "));
+        drop(hold);
+
+        for (mut stream, expected) in [(first, "read-1"), (second, "read-2")] {
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            let result: AgentResponse = serde_json::from_str(body).unwrap();
+            assert_eq!(result.request_id, expected);
+        }
+        let events = gateway.audit.events.lock().unwrap();
+        let ids: Vec<_> = events
+            .iter()
+            .map(|event| event.request_id.as_str())
+            .collect();
+        assert_eq!(ids, ["read-1", "read-1", "read-2", "read-2"]);
+    });
+}
+
+#[test]
+fn fully_buffered_request_is_reauthenticated_after_waiting_for_dispatch() {
+    let gateway = Gateway::new();
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let hold = gateway.session.dispatch.try_lock().unwrap();
+    let mut queued = std::pin::pin!(route_request(
+        gateway.request(INFO),
+        PORT,
+        &gateway.directory,
+        gateway.audit.clone(),
+        &gateway.session,
+        &gateway.limits,
+        Instant::now() + CONNECTION_TIMEOUT,
+    ));
+    // Full is immediately ready. The only wait before the worker is for
+    // the occupied dispatch slot, so revocation happens after admission.
+    runtime.block_on(std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    }));
+    let mut store = AgentStore::load(&gateway.directory).unwrap();
+    assert!(store.revoke_agent(&gateway.agent.id).unwrap());
+    drop(hold);
+    let reply = runtime.block_on(queued);
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert!(gateway.audit.events.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -507,8 +579,7 @@ fn every_single_byte_substitution_is_rejected_or_round_trips_as_a_typed_read() {
             body[offset] = byte;
             let input = Full::new(Bytes::from(body));
             match runtime.block_on(read_operation(input, INFO.len())) {
-                Ok((request, waited)) => {
-                    assert!(!waited);
+                Ok(request) => {
                     assert_eq!(
                         request.operation,
                         aegis_protocol::AgentOperation::SystemInfo
@@ -558,7 +629,7 @@ fn every_truncation_and_the_exact_body_size_limit_are_checked() {
     padded.resize(MAX_BODY_BYTES + 1, b' ');
     for length in [MAX_BODY_BYTES - 1, MAX_BODY_BYTES] {
         assert_eq!(
-            read(&padded[..length], length).unwrap().0.request_id,
+            read(&padded[..length], length).unwrap().request_id,
             "read-1"
         );
     }

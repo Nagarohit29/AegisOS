@@ -156,7 +156,7 @@ Run `cargo test --locked -p aegis-runtime --lib http_server::route_tests` for th
 
 When a client sends an unauthorized request in pieces, the gateway sends the denial immediately. It then discards up to 32 KiB of trailing bytes for at most 200 ms within the existing connection deadline. This [staged close](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) keeps a late body from erasing a denial on Windows. No additional request is dispatched.
 
-The gateway can read other requests while one client is still sending its headers or body. At 16 connections it waits for a slot before accepting another socket. Each accepted connection has a ten-second deadline. If reading an operation body had to wait, the gateway authenticates the same agent again and reloads its grants before dispatch. Each request counts once against the rate limits.
+The gateway keeps network I/O responsive while a client sends its request or the audit broker is busy. At 16 connections it waits for a slot before accepting another socket. Each accepted connection has a ten-second deadline. A single blocking worker at a time handles dispatch so the two audit events for a read stay together. The worker authenticates the same agent again and reloads its grants before dispatch. Each request counts once against the rate limits. A busy journal can still delay a read beyond a shorter client timeout.
 
 Ready requests can finish before earlier arrivals. The gateway still runs one audited operation at a time, keeping authorization, execution and completion together. It checks the deadline before starting that work. A synchronous operation already in progress can delay other requests and timer processing.
 

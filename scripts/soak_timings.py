@@ -120,7 +120,11 @@ def summarize(stream, expected, *, require_connections=False):
 def main(args, stream):
     try:
         if args == ["--connections"]:
-            *_, clients, connections = samples(stream)
+            _, _, routes, clients, connections = samples(stream)
+            # Installed service runs do not expose storage timings. The
+            # gateway still distinguishes admission/queueing from dispatch.
+            report("before_dispatch", (row[0] for row in routes))
+            report("dispatch", (row[1] for row in routes))
             complete = connection_summary(clients, connections)
         elif len(args) == 2 and args[0] == "--with-connections":
             complete = summarize(stream, int(args[1]), require_connections=True)

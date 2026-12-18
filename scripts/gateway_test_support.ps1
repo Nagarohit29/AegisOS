@@ -135,7 +135,7 @@ function Invoke-AegisTestSmoke {
         if ($measure) {
             # Diagnose a partial failure without masking the original assertion.
             Get-Content -LiteralPath $TimingLog |
-                Where-Object { $_ -cmatch '^gateway_connection_us=' } |
+                Where-Object { $_ -cmatch '^(gateway_connection|soak_route)_us=' } |
                 ForEach-Object { $timings.Add($_) }
             $timings | & $Python -I -B (Join-Path $PSScriptRoot 'soak_timings.py') --connections
             $timingExit = $LASTEXITCODE

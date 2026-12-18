@@ -305,6 +305,15 @@ class SoakTimings(unittest.TestCase):
         self.assertIn("slowest_dispatch_ms=50.000 pipe_including_store_ms=4.000 store_ms=2.000", report)
         self.assertNotIn("private", report)
 
+    def test_service_report_separates_dispatch_from_waiting(self):
+        sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
+                  b"gateway_connection_us=1234 30000 1000 28500 200 0\n")
+        self.assertEqual(timings.main(["--connections"], io.BytesIO(self.gateway + sample)), 0)
+        report = self.output.getvalue()
+        self.assertIn("soak_timing=before_dispatch samples=1 p50_ms=2.000", report)
+        self.assertIn("soak_timing=dispatch samples=1 p50_ms=21.000", report)
+        self.assertNotIn("private", report)
+
     def test_connection_report_checks_both_sides_and_preserves_partial_failures(self):
         client = b"gateway_client_us=1234 200 300 8600 8750 200 0\n"
         gateway = b"gateway_connection_us=1234 8160 80 8000 200 0\n"
