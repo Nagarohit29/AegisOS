@@ -113,6 +113,13 @@ fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
 }
 
 fn run() -> std::io::Result<()> {
+    #[cfg(all(windows, feature = "managed-journal"))]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--workspace-stdio-v2")])
+    {
+        return aegis_audit::managed::serve();
+    }
     let (service, verify, config) = match parse_args() {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Ok(()),

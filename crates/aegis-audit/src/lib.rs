@@ -6,6 +6,8 @@
 
 #[cfg(windows)]
 pub mod identity;
+#[cfg(feature = "managed-journal")]
+pub mod managed;
 pub mod pipe;
 #[cfg(windows)]
 pub mod service;
@@ -286,6 +288,14 @@ impl AuditStore {
     }
 
     fn recover_and_verify(&mut self) -> io::Result<()> {
+        let active_actual_len = self.visit_committed(|_| Ok(()))?;
+        self.recover_pending_tail(active_actual_len)
+    }
+
+    fn visit_committed(
+        &mut self,
+        mut visit: impl FnMut(&AuditEvent) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let mut expected_sequence = 0_u64;
         let mut previous_mac = GENESIS_MAC.to_owned();
         let mut active_actual_len = 0_u64;
@@ -334,6 +344,7 @@ impl AuditStore {
                 if !constant_time_eq(expected_mac.as_bytes(), envelope.mac.as_bytes()) {
                     return Err(invalid_data("audit record authentication failed"));
                 }
+                visit(&envelope.event)?;
                 expected_sequence = envelope.sequence;
                 previous_mac = envelope.mac;
                 offset = offset
@@ -351,7 +362,7 @@ impl AuditStore {
                 "trusted checkpoint does not match journal head",
             ));
         }
-        self.recover_pending_tail(active_actual_len)
+        Ok(active_actual_len)
     }
 
     fn recover_pending_tail(&mut self, actual_len: u64) -> io::Result<()> {

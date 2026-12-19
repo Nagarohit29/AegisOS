@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [features]
 soak-timings = []
+managed-journal = []
 
 [dependencies]
 aegis-core = { path = "../aegis-core" }
