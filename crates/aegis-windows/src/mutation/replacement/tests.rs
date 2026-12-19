@@ -8,11 +8,15 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("aegis-txf-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("aegis-txf-{}-{nanos}-{id}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("target"), b"old").unwrap();
         fs::write(root.join("stage"), b"new").unwrap();

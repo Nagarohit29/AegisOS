@@ -1273,12 +1273,16 @@ mod tests {
     }
 
     pub(super) fn temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Windows can return the same timestamp to parallel fixtures in this process.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "aegisos-runtime-{label}-{}-{nonce}",
+            "aegisos-runtime-{label}-{}-{nonce}-{id}",
             std::process::id()
         ))
     }
