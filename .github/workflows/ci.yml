@@ -50,7 +50,7 @@ jobs:
         run: cargo clippy --locked -p aegis-mutation-broker --features managed-workspace --all-targets -- -D warnings
 
       - name: Exercise managed versions, recovery and conflicts
-        run: cargo test --locked -p aegis-mutation-broker --features managed-workspace --lib workspace::
+        run: cargo test --locked -p aegis-mutation-broker --features managed-workspace --lib "workspace::"
 
   windows-static:
     name: windows integration gate
