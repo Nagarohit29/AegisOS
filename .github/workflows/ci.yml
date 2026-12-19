@@ -163,6 +163,25 @@ jobs:
         shell: pwsh
         run: ./scripts/test_audit_upgrade.ps1
 
+  windows-recovery:
+    name: Windows storage and broker recovery
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Exhaust a fresh, bounded virtual disk and verify recovery
+        shell: pwsh
+        run: ./scripts/test_storage_recovery.ps1
+
   security-audit:
     name: dependency audit
     runs-on: ubuntu-24.04
