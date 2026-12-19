@@ -60,9 +60,19 @@ try {
             throw 'Broker build or permissions changed unexpectedly.'
         }
         & $manage -Action Start
-        & $smoke
-        # Keep the unmodified default-release test above. Repeat on a fresh
-        # gateway with diagnostics to compare rollback and re-upgrade.
+        Write-Host "audit_stage=$($version.Stage) mode=release starting_sequence=$($before.Sequence)"
+        try {
+            & $smoke
+        }
+        catch {
+            # Preserve the original failure and deadline. A fresh read-only
+            # diagnostic gateway can still show where time was spent.
+            $originalFailure = $_
+            Write-Host "audit_stage=$($version.Stage) mode=diagnostic_after_failure"
+            try { & $smoke -MeasureLatency } catch { Write-Warning 'Diagnostic smoke also failed.' }
+            throw $originalFailure
+        }
+        Write-Host "audit_stage=$($version.Stage) mode=diagnostic"
         & $smoke -MeasureLatency
         & $manage -Action Stop
         $after = Get-TestAuditHistory $data
