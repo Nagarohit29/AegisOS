@@ -102,8 +102,10 @@ pub struct AgentRequest {
     pub operation: AgentOperation,
 }
 
+// An omitted field always denotes the original read contract. Never promote
+// a legacy message when adding support for newer, explicit capabilities.
 fn default_capability_contract_version() -> u16 {
-    CAPABILITY_CONTRACT_VERSION
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,13 +420,38 @@ mod tests {
     }
 
     #[test]
-    fn old_requests_default_to_the_current_capability_contract_version() {
+    fn omitted_contract_always_means_version_one() {
         let request: AgentRequest = serde_json::from_str(
             r#"{"api_version":1,"request_id":"req-old","operation":"system_info"}"#,
         )
         .unwrap();
-        assert_eq!(request.contract_version, CAPABILITY_CONTRACT_VERSION);
+        assert_eq!(request.contract_version, 1);
         request.validate().unwrap();
+
+        let mut value =
+            serde_json::to_value(AgentResponse::success("req-old", serde_json::json!({}))).unwrap();
+        value.as_object_mut().unwrap().remove("contract_version");
+        assert_eq!(
+            serde_json::from_value::<AgentResponse>(value)
+                .unwrap()
+                .contract_version,
+            1
+        );
+    }
+
+    #[test]
+    fn explicit_managed_version_cannot_enter_the_legacy_route() {
+        let request: AgentRequest = serde_json::from_str(
+            r#"{"api_version":1,"contract_version":2,"request_id":"req-v2","operation":"system_info"}"#,
+        )
+        .unwrap();
+        assert!(request.validate().is_err());
+        assert!(
+            serde_json::from_str::<AgentRequest>(
+                r#"{"api_version":1,"request_id":"req-old","operation":"managed_edit"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
