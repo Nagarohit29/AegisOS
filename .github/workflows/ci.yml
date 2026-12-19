@@ -182,6 +182,13 @@ jobs:
         shell: pwsh
         run: ./scripts/test_storage_recovery.ps1
 
+      - name: Build default service executables
+        run: cargo build --release --locked --bin aegis-audit-broker --bin aegis-mutation-broker
+
+      - name: Verify installed mutation denials, audit outage and restarts
+        shell: pwsh
+        run: ./scripts/test_mutation_service.ps1
+
   security-audit:
     name: dependency audit
     runs-on: ubuntu-24.04
