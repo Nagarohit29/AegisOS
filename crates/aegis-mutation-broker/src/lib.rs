@@ -7,6 +7,9 @@
 //! the handle-pinned Windows adapter; this crate does not create a second
 //! policy engine or audit journal.
 
+#[cfg(feature = "managed-workspace")]
+pub mod workspace;
+
 #[cfg(windows)]
 use aegis_core::AuditSink;
 use aegis_core::{

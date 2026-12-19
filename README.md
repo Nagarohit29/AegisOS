@@ -117,6 +117,16 @@ Windows stores agent records under `%LOCALAPPDATA%\AegisOS\agents`. Interactive 
 
 Initial limits: 32 KiB request body, 8 KiB header buffer, 10-second connection deadline, 64 enrolled agents maximum, 60 requests/minute per agent, and 600 requests/minute globally. Browser-originated requests are rejected.
 
+### Managed document prototype
+
+The mutation broker's optional `managed-workspace` feature is a library experiment. It adds no CLI, service switch, gateway capability or write route. Version 1 remains the only public contract. Missing versions stay on version 1. Default builds exclude SQLite.
+
+The experiment imports approved bytes into a broker-owned document of at most 1 MiB. Explicit version 2 proposals bind the user, agent, document, action, generation, policy revision, content digest, operation and one-use approval. A restore appends a new version. No operation modifies a source file. Provision a new, empty private local directory for the store. Opening an incompatible or missing database fails without creating a replacement.
+
+Each edit requires a durable intent. The SQLite transaction advances the head and records the immutable version, approval use and pending completion together. A pending document refuses new edits. On uncertainty, query the exact operation under a current grant and reconcile the independent journal before proceeding. Never resubmit a write automatically.
+
+Run `cargo test --locked -p aegis-mutation-broker --features managed-workspace --lib workspace::` with Rust 1.89 or later and a C compiler. The feature uses bundled SQLite. The tests use isolated grants and a test implementation of idempotent audit confirmation. The Windows test publishes a private staging file to an unused name under its own temporary directory. Production integration still needs a protected storage provider, live approval and policy adapters, independent audit confirmation by event ID, and separate import and export authorization. Do not enable live edits based on these tests.
+
 ## Build and test
 
 Install the Rust stable toolchain, Visual Studio C++ build tools, and a Windows SDK for native MSVC builds.
