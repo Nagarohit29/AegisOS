@@ -661,8 +661,6 @@ fn handle_client(
 ) -> io::Result<()> {
     // The server keeps this connected pipe open until handle_client returns.
     let pipe = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
-    let peer_sid = aegis_audit::identity::named_pipe_client_sid(pipe)?;
-    let peer = PipePeerIdentity::authenticated_local(peer_sid);
     let mut length = [0_u8; 4];
     if !pipe_read_exact(handle, &mut length, stop)? {
         return Ok(());
@@ -679,6 +677,16 @@ fn handle_client(
         if !pipe_read_exact(handle, &mut bytes, stop)? {
             return Ok(());
         }
+        // Query the authenticated sender of this message. A service account
+        // cannot assume access to the interactive user's process or token.
+        let peer_sid = aegis_audit::identity::named_pipe_message_sid(pipe)?;
+        if peer_sid != broker.config().client_sid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected pipe peer",
+            ));
+        }
+        let peer = PipePeerIdentity::authenticated_local(peer_sid);
         match serde_json::from_slice::<MutationBrokerRequest>(&bytes) {
             Ok(request) => {
                 let response = broker.process(&request, &peer, aegis_core::now_unix_ms());

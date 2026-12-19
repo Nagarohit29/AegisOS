@@ -29,6 +29,38 @@ pub fn named_pipe_client_sid(pipe: BorrowedHandle<'_>) -> io::Result<String> {
     process_sid(process.as_raw_handle())
 }
 
+/// Identify the sender of the last read on a connected local server pipe.
+/// Call on the broker's own thread, after reading a frame. Do not run any
+/// request processing or allocate while the thread has the client's identity.
+pub fn named_pipe_message_sid(pipe: BorrowedHandle<'_>) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::RevertToSelf;
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    let mut token = null_mut();
+    // SAFETY: the caller holds the connected pipe. The thread pseudo-handle
+    // is borrowed. OpenAsSelf supports clients limited to identification.
+    let (opened, error) = unsafe {
+        if ImpersonateNamedPipeClient(pipe.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+        let error = GetLastError();
+        if RevertToSelf() == 0 {
+            // Continuing could run the next request under the previous client.
+            std::process::abort();
+        }
+        (opened, error)
+    };
+    if opened == 0 {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: a successful OpenThreadToken returned an owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    token_to_sid(token.as_handle())
+}
+
 fn process_sid(process: HANDLE) -> io::Result<String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
@@ -93,5 +125,7 @@ mod tests {
         assert_eq!(current_process_sid().unwrap(), sid);
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(named_pipe_client_sid(file.as_handle()).is_err());
+        assert!(super::named_pipe_message_sid(file.as_handle()).is_err());
+        assert_eq!(current_process_sid().unwrap(), sid);
     }
 }
