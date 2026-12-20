@@ -201,6 +201,8 @@ impl Authority for Auth<'_> {
 enum Endpoint {
     #[cfg(windows)]
     Process(aegis_audit::managed::Client),
+    #[cfg(windows)]
+    Service(aegis_audit::managed::isolated::Client),
     #[cfg(test)]
     Isolated(Box<aegis_audit::managed::Ledger>),
     #[cfg(test)]
@@ -215,6 +217,8 @@ impl Endpoint {
         let expected = match self {
             #[cfg(windows)]
             Self::Process(c) => c.initial_completions(),
+            #[cfg(windows)]
+            Self::Service(c) => c.anchor().map_err(|_| Error::AuditUnavailable)?.completed,
             #[cfg(test)]
             Self::Isolated(log) => log.completed_count(),
             #[cfg(test)]
@@ -267,6 +271,8 @@ impl Endpoint {
         match self {
             #[cfg(windows)]
             Self::Process(client) => client.confirm(step, record),
+            #[cfg(windows)]
+            Self::Service(client) => client.confirm(step, record),
             #[cfg(test)]
             Self::Isolated(ledger) => ledger.confirm(step, record).unwrap_or(false),
             #[cfg(test)]
@@ -330,6 +336,27 @@ pub struct ManagedBroker {
 }
 
 impl ManagedBroker {
+    /// Trusted host only. Both roles and the workspace ID are supplied by
+    /// protected administrator configuration, never an application request.
+    #[cfg(windows)]
+    pub fn start_isolated(
+        parent: &Path,
+        agents: &Path,
+        create: bool,
+        pair: aegis_audit::managed::isolated::Pair,
+    ) -> Result<Self> {
+        let id = pair.workspace;
+        let mut client =
+            aegis_audit::managed::isolated::Client::connect(pair).map_err(|_| Error::Denied)?;
+        let anchor = client.anchor().map_err(|_| Error::AuditUnavailable)?;
+        if create && anchor.sequence != 0 {
+            return Err(Error::Conflict);
+        }
+        Self::connect_bound(parent, agents, create, Some(id), |_, _| {
+            Ok(Endpoint::Service(client))
+        })
+    }
+
     /// Use the audit executable beside the trusted broker. No PATH search.
     #[cfg(windows)]
     pub fn start(parent: &Path, agents: &Path, create: bool) -> Result<Self> {
@@ -353,6 +380,15 @@ impl ManagedBroker {
         create: bool,
         open: impl FnOnce(&Path, [u8; 16]) -> Result<Endpoint>,
     ) -> Result<Self> {
+        Self::connect_bound(parent, agents, create, None, open)
+    }
+    fn connect_bound(
+        parent: &Path,
+        agents: &Path,
+        create: bool,
+        expected: Option<[u8; 16]>,
+        open: impl FnOnce(&Path, [u8; 16]) -> Result<Endpoint>,
+    ) -> Result<Self> {
         database_path(agents)?;
         let root = parent.join("managed-v2");
         let pin = access::provision(&root, create).inspect_err(|_e| {
@@ -369,11 +405,20 @@ impl ManagedBroker {
             #[cfg(test)]
             eprintln!("workspace_stage=database category={_e:?}");
         })?;
+        if create && let Some(id) = expected {
+            store.db.execute(
+                "UPDATE workspace_identity SET id=?1 WHERE singleton=1",
+                [id],
+            )?;
+        }
         let workspace = store.db.query_row(
             "SELECT id FROM workspace_identity WHERE singleton=1",
             [],
             |r| r.get(0),
         )?;
+        if expected.is_some_and(|id| id != workspace) {
+            return Err(Error::Denied);
+        }
         let mut endpoint = open(&root.join("audit"), workspace)?;
         endpoint.validate_history(&store.db, workspace)?;
         let host = Host {

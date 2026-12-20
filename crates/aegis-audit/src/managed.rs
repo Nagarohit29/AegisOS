@@ -9,6 +9,8 @@ use std::io;
 #[cfg(windows)]
 mod channel;
 #[cfg(windows)]
+pub mod isolated;
+#[cfg(windows)]
 pub use channel::{Client, serve};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,7 +81,22 @@ pub struct Ledger {
     failed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    pub sequence: u64,
+    pub head: String,
+    pub completed: usize,
+}
+
 impl Ledger {
+    pub fn anchor(&self) -> Anchor {
+        Anchor {
+            sequence: self.store.sequence(),
+            head: self.store.head_mac().to_owned(),
+            completed: self.completed_count(),
+        }
+    }
     pub fn open(mut store: AuditStore, workspace: [u8; 16]) -> io::Result<Self> {
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
         store.visit_committed(|event| {

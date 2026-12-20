@@ -208,6 +208,28 @@ jobs:
         shell: pwsh
         run: ./scripts/test_managed_workspace.ps1
 
+  managed-services:
+    name: Windows managed service isolation
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Build the isolated test host
+        run: cargo build --locked -p aegis-mutation-broker --features managed-workspace --example managed_services
+
+      - name: Verify distinct service accounts and protected files
+        shell: pwsh
+        run: ./scripts/test_managed_services.ps1
+
   security-audit:
     name: dependency audit
     runs-on: ubuntu-24.04

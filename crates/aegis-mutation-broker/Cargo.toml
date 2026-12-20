@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "aegis-mutation-broker"
 path = "src/main.rs"
 
+[[example]]
+name = "managed_services"
+required-features = ["managed-workspace"]
+
 [features]
 # The isolated prototype requires Rust 1.89+. Default service builds omit SQLite.
 managed-workspace = ["dep:rusqlite", "dep:aegis-runtime", "aegis-runtime/managed-approvals", "aegis-audit/managed-journal"]

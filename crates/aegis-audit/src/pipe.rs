@@ -475,7 +475,7 @@ fn write_response_and_ack(
 }
 
 #[cfg(windows)]
-fn pipe_read_exact(
+pub(crate) fn pipe_read_exact(
     handle: windows_sys::Win32::Foundation::HANDLE,
     buffer: &mut [u8],
     stop: &Arc<std::sync::atomic::AtomicBool>,
