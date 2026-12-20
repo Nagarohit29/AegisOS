@@ -10,6 +10,8 @@ pub mod identity;
 pub mod managed;
 pub mod pipe;
 #[cfg(windows)]
+mod segment;
+#[cfg(windows)]
 pub mod service;
 
 use aegis_core::AuditEvent;
@@ -106,6 +108,8 @@ pub struct AuditStore {
     segment_records: u64,
     segment_start_sequence: u64,
     segment_start_mac: String,
+    #[cfg(windows)]
+    segment_identity: Option<segment::Identity>,
     _lock: File,
 }
 
@@ -145,6 +149,8 @@ impl AuditStore {
                 segment_records,
                 segment_start_sequence: 0,
                 segment_start_mac: GENESIS_MAC.to_owned(),
+                #[cfg(windows)]
+                segment_identity: None,
                 _lock: lock,
             };
             store.verify_checkpoint()?;
@@ -167,6 +173,8 @@ impl AuditStore {
                 segment_records,
                 segment_start_sequence: 0,
                 segment_start_mac: GENESIS_MAC.to_owned(),
+                #[cfg(windows)]
+                segment_identity: None,
                 _lock: lock,
             };
             let path = store.segment_path(1);
@@ -206,14 +214,29 @@ impl AuditStore {
 
         #[cfg(feature = "soak-timings")]
         let opening = started.elapsed();
-        let segment = File::open(self.segment_path(self.head.segment_id))?;
+        #[cfg(windows)]
+        let mut file = segment::open(
+            &self.segment_path(self.head.segment_id),
+            &mut self.segment_identity,
+        )?;
+        #[cfg(windows)]
+        let reader = &file;
+        #[cfg(not(windows))]
+        let reader = &File::open(self.segment_path(self.head.segment_id))?;
         #[cfg(feature = "soak-timings")]
         let opened = started.elapsed();
-        let current_count = self.verify_active_segment(segment)?;
+        let current_count = self.verify_active_segment(reader)?;
         #[cfg(feature = "soak-timings")]
         let verified = started.elapsed();
         if current_count >= self.segment_records {
             self.rotate_segment()?;
+            #[cfg(windows)]
+            {
+                file = segment::open(
+                    &self.segment_path(self.head.segment_id),
+                    &mut self.segment_identity,
+                )?;
+            }
         }
 
         let sequence = self
@@ -252,8 +275,11 @@ impl AuditStore {
         let intended = started.elapsed();
         let pending_head = self.head.clone();
 
-        let path = self.segment_path(self.head.segment_id);
-        let mut file = OpenOptions::new().append(true).read(true).open(path)?;
+        #[cfg(not(windows))]
+        let mut file = OpenOptions::new()
+            .append(true)
+            .read(true)
+            .open(self.segment_path(self.head.segment_id))?;
         if file.metadata()?.len() != self.head.byte_offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -484,7 +510,7 @@ impl AuditStore {
         Ok(())
     }
 
-    fn verify_active_segment(&self, file: File) -> io::Result<u64> {
+    fn verify_active_segment(&self, file: &File) -> io::Result<u64> {
         if file.metadata()?.len() != self.head.byte_offset {
             return Err(invalid_data(
                 "active segment length differs from trusted checkpoint",
@@ -548,6 +574,10 @@ impl AuditStore {
             self.segment_start_sequence = previous_start_sequence;
             self.segment_start_mac = previous_start_mac;
             return Err(error);
+        }
+        #[cfg(windows)]
+        {
+            self.segment_identity = None;
         }
         Ok(())
     }
@@ -872,7 +902,7 @@ mod tests {
     use aegis_core::{AuditPhase, Capability, PolicyDecision};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -938,6 +968,60 @@ mod tests {
         drop(store);
         let reopened = AuditStore::open(&dir, key).unwrap();
         assert_eq!(reopened.sequence(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn active_segment_identity_change_is_rejected_even_with_matching_contents() {
+        let dir = temp_dir("segment-identity");
+        let mut store = AuditStore::open(&dir, [0x37; 32]).unwrap();
+        store.append(&event("initial")).unwrap();
+        let first = store.segment_path(1);
+        let saved = dir.join("original");
+        let bytes = fs::read(&first).unwrap();
+        let checkpoint = fs::read(dir.join("head.json")).unwrap();
+        fs::rename(&first, &saved).unwrap();
+        fs::write(&first, &bytes).unwrap();
+        assert_eq!(
+            store.append(&event("swapped")).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.append(&event("still-swapped")).is_err());
+        assert_eq!(fs::read(&first).unwrap(), bytes);
+        assert_eq!(fs::read(&saved).unwrap(), bytes);
+        assert_eq!(fs::read(dir.join("head.json")).unwrap(), checkpoint);
+        assert_eq!(store.sequence(), 1);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn competing_writer_blocks_before_intent_and_rotation_rebinds_the_segment() {
+        let dir = temp_dir("segment-writer");
+        let key = [0x38; 32];
+        let mut store = AuditStore::open_with_segment_limit(&dir, key, 2).unwrap();
+        store.append(&event("first")).unwrap();
+        let checkpoint = fs::read(dir.join("head.json")).unwrap();
+        let contender = OpenOptions::new()
+            .append(true)
+            .open(store.segment_path(1))
+            .unwrap();
+        let error = store.append(&event("contended")).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+        );
+        assert!(store.head.pending.is_none());
+        assert_eq!(fs::read(dir.join("head.json")).unwrap(), checkpoint);
+        drop(contender);
+        for label in ["second", "third", "fourth"] {
+            store.append(&event(label)).unwrap();
+        }
+        assert_eq!(store.active_segment(), 2);
+        drop(store);
+        assert_eq!(AuditStore::open(&dir, key).unwrap().sequence(), 4);
         fs::remove_dir_all(dir).unwrap();
     }
 
