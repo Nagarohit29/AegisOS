@@ -2,6 +2,8 @@
 #[cfg(windows)]
 mod app_container;
 #[cfg(windows)]
+mod overlapped;
+#[cfg(windows)]
 use crate::AuditStore;
 use aegis_core::{AuditEvent, AuditSink};
 #[cfg(windows)]
@@ -283,22 +285,23 @@ fn serve_pipe(
     stop: Arc<std::sync::atomic::AtomicBool>,
     mode: PipeMode,
 ) -> io::Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
-    use std::thread;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError,
-        INVALID_HANDLE_VALUE, LocalFree,
-    };
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let sddl = pipe_sddl(mode, pipe_name, client_sid)?;
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
     let mut descriptor = null_mut();
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -316,111 +319,76 @@ fn serve_pipe(
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
 
-    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                (MAX_FRAME_BYTES + 4) as u32,
-                (MAX_FRAME_BYTES + 4) as u32,
-                0,
-                &security,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            unsafe {
-                LocalFree(descriptor);
-            }
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut listen = PipeBackoff::new(20);
-        let connected = loop {
-            if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                break false;
-            }
-            let ok = unsafe { ConnectNamedPipe(handle, null_mut()) };
-            if ok != 0 {
-                break true;
-            }
-            let error = unsafe { GetLastError() };
-            if error == ERROR_PIPE_CONNECTED {
-                break true;
-            }
-            if error == ERROR_PIPE_LISTENING {
-                thread::sleep(listen.next_delay());
-                continue;
-            }
-            break false;
-        };
-
-        if connected {
-            if let Err(error) = handle_client(handle, &store, &stop) {
-                // Protocol and acknowledgement errors are isolated to the
-                // current client. Only a tagged storage failure stops the
-                // broker so the gateway continues to fail closed.
+    // Keep the same local instance and ACL across clients. Windows can
+    // signal the next connection immediately after the previous disconnect.
+    // SAFETY: both the name and security descriptor live through creation.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            (MAX_FRAME_BYTES + 4) as u32,
+            (MAX_FRAME_BYTES + 4) as u32,
+            0,
+            &security,
+        )
+    };
+    let pipe = if raw == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: this is the sole owner of the new pipe handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    };
+    // SAFETY: the descriptor was allocated by the conversion above.
+    unsafe { LocalFree(descriptor) };
+    let mut server = overlapped::Server::new(pipe?, &stop)?;
+    while !stop.load(Ordering::SeqCst) {
+        if server.connect()? {
+            if let Err(error) = handle_client(&mut server, &store) {
+                // Isolate protocol and acknowledgement failures. A storage
+                // failure still stops the service and prevents more appends.
                 if is_fatal_client_error(&error) {
-                    unsafe {
-                        DisconnectNamedPipe(handle);
-                        CloseHandle(handle);
-                        LocalFree(descriptor);
-                    }
                     return Err(error);
                 }
             }
         }
-        unsafe {
-            DisconnectNamedPipe(handle);
-            CloseHandle(handle);
-        }
-    }
-    unsafe {
-        LocalFree(descriptor);
+        server.disconnect()?;
     }
     Ok(())
 }
 
 #[cfg(windows)]
 fn handle_client(
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    pipe: &mut overlapped::Server<'_>,
     store: &Arc<Mutex<AuditStore>>,
-    stop: &Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let mut length = [0_u8; 4];
-    if !pipe_read_exact(handle, &mut length, stop)? {
-        return Ok(());
-    }
+    pipe.read_exact(&mut length)?;
     let frame_len = u32::from_le_bytes(length) as usize;
     if frame_len == 0 || frame_len > MAX_FRAME_BYTES {
         return write_response_and_ack(
-            handle,
+            pipe,
             &AppendResponse {
                 ok: false,
                 sequence: 0,
                 error: Some("invalid_frame_length".into()),
             },
-            stop,
         );
     }
     let mut bytes = vec![0_u8; frame_len];
-    if !pipe_read_exact(handle, &mut bytes, stop)? {
-        return Ok(());
-    }
+    pipe.read_exact(&mut bytes)?;
     let request: AppendRequest = match serde_json::from_slice::<AppendRequest>(&bytes) {
         Ok(request) if request.version == PROTOCOL_VERSION => request,
         _ => {
             return write_response_and_ack(
-                handle,
+                pipe,
                 &AppendResponse {
                     ok: false,
                     sequence: 0,
                     error: Some("invalid_request".into()),
                 },
-                stop,
             );
         }
     };
@@ -429,23 +397,21 @@ fn handle_client(
         .map_err(|_| io::Error::other("audit store mutex poisoned"))?;
     match guard.append(&request.event) {
         Ok(()) => write_response_and_ack(
-            handle,
+            pipe,
             &AppendResponse {
                 ok: true,
                 sequence: guard.sequence(),
                 error: None,
             },
-            stop,
         ),
         Err(error) => {
             let _ = write_response_and_ack(
-                handle,
+                pipe,
                 &AppendResponse {
                     ok: false,
                     sequence: 0,
                     error: Some(error.to_string()),
                 },
-                stop,
             );
             Err(io::Error::other(format!(
                 "audit storage append failed: {error}"
@@ -456,15 +422,15 @@ fn handle_client(
 
 #[cfg(windows)]
 fn write_response_and_ack(
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    pipe: &mut overlapped::Server<'_>,
     response: &AppendResponse,
-    stop: &Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
-    write_response(handle, response)?;
+    let bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
+    let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&bytes);
+    pipe.write_all(&frame)?;
     let mut ack = [0_u8; 1];
-    if !pipe_read_exact(handle, &mut ack, stop)? {
-        return Ok(());
-    }
+    pipe.read_exact(&mut ack)?;
     if ack[0] != ACK_BYTE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -474,7 +440,8 @@ fn write_response_and_ack(
     Ok(())
 }
 
-#[cfg(windows)]
+// The opt-in managed journal uses a separate nonblocking pipe protocol.
+#[cfg(all(windows, feature = "managed-journal"))]
 pub(crate) fn pipe_read_exact(
     handle: windows_sys::Win32::Foundation::HANDLE,
     buffer: &mut [u8],
@@ -521,48 +488,6 @@ pub(crate) fn pipe_read_exact(
     Ok(true)
 }
 
-#[cfg(windows)]
-fn write_response(
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    response: &AppendResponse,
-) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_NO_DATA, GetLastError};
-    use windows_sys::Win32::Storage::FileSystem::WriteFile;
-
-    let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
-    let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
-    frame.append(&mut bytes);
-    let deadline = std::time::Instant::now() + IO_DEADLINE;
-    let mut offset = 0;
-    while offset < frame.len() {
-        let mut written = 0_u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                frame[offset..].as_ptr(),
-                (frame.len() - offset) as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            if unsafe { GetLastError() } == ERROR_NO_DATA && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
-            return Err(io::Error::last_os_error());
-        }
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "audit IPC write returned zero",
-            ));
-        }
-        offset += written as usize;
-    }
-    Ok(())
-}
-
 #[cfg(any(windows, test))]
 fn is_fatal_client_error(error: &io::Error) -> bool {
     error
@@ -596,6 +521,57 @@ mod tests {
             for ms in expected {
                 assert_eq!(wait.next_delay(), std::time::Duration::from_millis(ms));
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_drains_an_idle_connect_or_an_incomplete_frame() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Exercise the real stop flag without installing a Windows service.
+        for stalled in [false, true] {
+            let label = format!(
+                "aegis-audit-stop-{}-{}",
+                std::process::id(),
+                getrandom::u64().unwrap()
+            );
+            let path = std::env::temp_dir().join(&label);
+            std::fs::create_dir(&path).unwrap();
+            let store = Arc::new(Mutex::new(AuditStore::open(&path, [0x31; 32]).unwrap()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let pipe = format!("{LOCAL_PREFIX}{label}");
+            let sid = crate::identity::current_process_sid().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = {
+                let flag = Arc::clone(&stop);
+                let log = Arc::clone(&store);
+                let name = pipe.clone();
+                std::thread::spawn(move || {
+                    let result = serve_pipe(log, &name, &sid, flag, PipeMode::Console);
+                    tx.send(result).unwrap();
+                })
+            };
+            let mut client = connect_pipe(&pipe, IO_DEADLINE).unwrap();
+            let held = if stalled {
+                client.write_all(&[4]).unwrap();
+                Some(client)
+            } else {
+                drop(client);
+                None
+            };
+            // Keep an incomplete body open past shutdown. Waiting for its
+            // five-second I/O timeout instead of cancellation fails this test.
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            worker.join().unwrap();
+            drop(held);
+            assert_eq!(store.lock().unwrap().sequence(), 0);
+            drop(store);
+            std::fs::remove_dir_all(path).unwrap();
         }
     }
 

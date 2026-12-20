@@ -132,19 +132,16 @@ fn start_broker(label: &str, stderr: Stdio) -> TestBroker {
     }
 }
 
-#[test]
-fn stalled_frame_expires_and_the_next_append_is_durable() {
+fn open_client(name: &str) -> std::fs::File {
     use aegis_audit::pipe::LOCAL_CLIENT_ACCESS;
-    use std::io::Write;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
-    let mut broker = start_broker("stalled", Stdio::inherit());
     // The readiness probe may still own the single instance.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stalled = loop {
+    loop {
         match std::fs::OpenOptions::new()
             .access_mode(LOCAL_CLIENT_ACCESS)
-            .open(&broker.pipe_name)
+            .open(name)
         {
             Ok(pipe) => break pipe,
             Err(error)
@@ -157,7 +154,60 @@ fn stalled_frame_expires_and_the_next_append_is_durable() {
             }
             Err(error) => panic!("could not open test pipe: {error}"),
         }
-    };
+    }
+}
+
+#[test]
+fn split_frames_and_lost_acknowledgements_never_replay_an_append() {
+    use std::io::{Read, Write};
+
+    let mut broker = start_broker("split", Stdio::inherit());
+    // Disconnect before a complete request. The next connection must
+    // start with an empty frame, even on the same server handle.
+    let mut partial = open_client(&broker.pipe_name);
+    partial.write_all(&42_u32.to_le_bytes()).unwrap();
+    partial.write_all(b"{").unwrap();
+    drop(partial);
+    for (i, ack) in [None, Some(0), Some(0xA5)].into_iter().enumerate() {
+        let mut stream = open_client(&broker.pipe_name);
+        let data = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "event": event(format!("split-{i}")),
+        }))
+        .unwrap();
+        let prefix = (data.len() as u32).to_le_bytes();
+        stream.write_all(&prefix[..1]).unwrap();
+        stream.write_all(&prefix[1..]).unwrap();
+        for part in data.chunks(11) {
+            stream.write_all(part).unwrap();
+        }
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).unwrap();
+        let n = u32::from_le_bytes(size) as usize;
+        assert!((1..=1024).contains(&n));
+        let mut bytes = vec![0; n];
+        stream.read_exact(&mut bytes).unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["sequence"], i + 1);
+        if let Some(byte) = ack {
+            stream.write_all(&[byte]).unwrap();
+        }
+    }
+    BrokerAuditClient::new(&broker.pipe_name)
+        .append(&event("final".into()))
+        .unwrap();
+    broker.child.stop();
+    verify_sequence(&broker.directory.0, 4);
+}
+
+#[test]
+fn stalled_frame_expires_and_the_next_append_is_durable() {
+    use std::io::Write;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    let mut broker = start_broker("stalled", Stdio::inherit());
+    let mut stalled = open_client(&broker.pipe_name);
     // Leave the length prefix incomplete. Keep the handle open so only
     // the broker's read deadline can free the instance for the next client.
     stalled.write_all(&[1]).unwrap();
