@@ -28,6 +28,8 @@ pub enum Step {
     Complete,
     Verify,
     HasIntent,
+    Cancel,
+    VerifyCancelled,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ struct Binding {
     workspace_v2: [u8; 16],
     generation: i64,
     fingerprint: [u8; 32],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cancelled: bool,
 }
 
 impl Record {
@@ -49,11 +53,17 @@ impl Record {
             })
     }
 
-    fn event(&self, workspace: [u8; 16], phase: AuditPhase) -> io::Result<AuditEvent> {
+    fn event(
+        &self,
+        workspace: [u8; 16],
+        phase: AuditPhase,
+        cancelled: bool,
+    ) -> io::Result<AuditEvent> {
         let binding = Binding {
             workspace_v2: workspace,
             generation: self.generation,
             fingerprint: self.fingerprint,
+            cancelled,
         };
         Ok(AuditEvent {
             timestamp_unix_ms: now_unix_ms(),
@@ -70,6 +80,7 @@ impl Record {
 struct Entry {
     record: Record,
     completed: bool,
+    cancelled: bool,
 }
 
 /// Rebuild the index only from the authenticated committed prefix. There is
@@ -118,12 +129,13 @@ impl Ledger {
                 return Err(malformed());
             }
             match (event.phase, entries.get_mut(&record.operation)) {
-                (AuditPhase::Authorization, None) => {
+                (AuditPhase::Authorization, None) if !binding.cancelled => {
                     entries.insert(
                         record.operation.clone(),
                         Entry {
                             record,
                             completed: false,
+                            cancelled: false,
                         },
                     );
                 }
@@ -131,6 +143,7 @@ impl Ledger {
                     if prior.record == record && !prior.completed =>
                 {
                     prior.completed = true;
+                    prior.cancelled = binding.cancelled;
                 }
                 _ => return Err(malformed()),
             }
@@ -165,13 +178,16 @@ impl Ledger {
             (_, Some(prior)) if &prior.record != record => return Ok(false),
             (Step::Intent, None) => AuditPhase::Authorization,
             (Step::Intent, Some(prior)) => return Ok(!prior.completed),
-            (Step::Verify, Some(prior)) => return Ok(prior.completed),
+            (Step::Verify, Some(prior)) => return Ok(prior.completed && !prior.cancelled),
+            (Step::VerifyCancelled, Some(prior)) => return Ok(prior.completed && prior.cancelled),
             (Step::HasIntent, Some(_)) => return Ok(true),
-            (Step::Complete, Some(prior)) if prior.completed => return Ok(true),
-            (Step::Complete, Some(_)) => AuditPhase::Execution,
+            (Step::Complete | Step::Cancel, Some(prior)) if prior.completed => {
+                return Ok(prior.cancelled == (step == Step::Cancel));
+            }
+            (Step::Complete | Step::Cancel, Some(_)) => AuditPhase::Execution,
             (_, None) => return Ok(false),
         };
-        let event = record.event(self.workspace, phase)?;
+        let event = record.event(self.workspace, phase, step == Step::Cancel)?;
         // If the acknowledgement is uncertain, rebuild from the recovered
         // journal before handling any other request.
         self.failed = true;
@@ -180,7 +196,8 @@ impl Ledger {
             record.operation.clone(),
             Entry {
                 record: record.clone(),
-                completed: step == Step::Complete,
+                completed: matches!(step, Step::Complete | Step::Cancel),
+                cancelled: step == Step::Cancel,
             },
         );
         self.failed = false;
@@ -262,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_release_cannot_be_confirmed_or_replayed_after_restart() {
+        let temp = Temp::new("cancel");
+        let r = record();
+        let mut ledger = temp.open();
+        assert!(!ledger.confirm(Step::Cancel, &r).unwrap());
+        assert!(ledger.confirm(Step::Intent, &r).unwrap());
+        assert!(ledger.confirm(Step::Cancel, &r).unwrap());
+        drop(ledger);
+        let mut ledger = temp.open();
+        assert!(ledger.confirm(Step::VerifyCancelled, &r).unwrap());
+        assert!(ledger.confirm(Step::Cancel, &r).unwrap());
+        for step in [Step::Intent, Step::Complete, Step::Verify] {
+            assert!(!ledger.confirm(step, &r).unwrap());
+        }
+        assert_eq!(ledger.anchor().sequence, 2);
+    }
+
+    #[test]
     fn uncertain_append_requires_reopening_and_cannot_duplicate_intent() {
         let dir = Temp::new("uncertain");
         let mut ledger = dir.open();
@@ -279,7 +314,11 @@ mod tests {
         let dir = Temp::new("order");
         let mut store = dir.journal();
         store
-            .append(&record().event([7; 16], AuditPhase::Execution).unwrap())
+            .append(
+                &record()
+                    .event([7; 16], AuditPhase::Execution, false)
+                    .unwrap(),
+            )
             .unwrap();
         assert!(Ledger::open(store, [7; 16]).is_err());
     }

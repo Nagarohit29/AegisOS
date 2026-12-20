@@ -2,6 +2,7 @@
 //! handler can issue grants, approve a review, or supply a storage path.
 use super::*;
 mod recovery;
+mod transfer;
 pub use recovery::Checkpoint;
 
 #[cfg(test)]
@@ -49,6 +50,8 @@ impl Action {
     fn purpose(&self) -> &'static str {
         match self {
             Self::Import => "managed_import",
+            Self::ImportFile(_) => "managed_file_import",
+            Self::Export(_) => "managed_export",
             Self::Edit => "managed_edit",
             Self::Restore(_) => "managed_restore",
         }
@@ -148,8 +151,8 @@ impl Host {
         self.registered(caller.session, Some(caller.token))?;
         let (agent, user, _) = identity(caller.session)?;
         let (revision,expires):(i64,i64)=db.query_row(
-            "SELECT revision,expires_ms FROM grants WHERE document=?1 AND agent=?2 AND owner=?3 AND action=?4",
-            params![document,agent,user,action.purpose()],|r| Ok((r.get(0)?,r.get(1)?)))
+            "SELECT revision,expires_ms FROM grants WHERE document=?1 AND agent=?2 AND owner=?3 AND action=?4 AND selector=?5",
+            params![document,agent,user,action.purpose(),action.selector()?],|r| Ok((r.get(0)?,r.get(1)?)))
             .optional()?.ok_or(Error::Denied)?;
         let now = now_unix_ms();
         if now == 0 || expires <= 0 || now >= expires as u128 {
@@ -244,7 +247,8 @@ impl Endpoint {
                 agent: row.get(4)?,
                 generation: row.get(5)?,
             };
-            if p.workspace != workspace
+            if matches!(p.action, Action::Export(_))
+                || p.workspace != workspace
                 || p.fingerprint()? != record.fingerprint
                 || p.operation != record.operation
                 || p.agent != record.agent
@@ -263,6 +267,7 @@ impl Endpoint {
                 return Err(Error::AuditUnavailable);
             }
         }
+        verified += transfer::verify_exports(self, db, workspace)?;
         if verified != expected {
             return Err(Error::AuditUnavailable);
         }
@@ -284,6 +289,8 @@ impl Endpoint {
 }
 
 struct IndependentJournal {
+    #[cfg(test)]
+    cut: Option<transfer::Cut>,
     root: PathBuf,
     endpoint: Endpoint,
     #[cfg(all(test, windows))]
@@ -430,6 +437,8 @@ impl ManagedBroker {
             _pin: pin,
         };
         let journal = IndependentJournal {
+            #[cfg(test)]
+            cut: None,
             root,
             endpoint,
             #[cfg(all(test, windows))]
@@ -459,10 +468,10 @@ impl ManagedBroker {
         let (agent, user, _) = identity(session)?;
         let tx = self.store.begin()?;
         let revision=tx.query_row(
-            "INSERT INTO grants(document,owner,agent,action,revision,expires_ms) VALUES(?1,?2,?3,?4,1,?5)
-             ON CONFLICT(document) DO UPDATE SET agent=excluded.agent,action=excluded.action,
+            "INSERT INTO grants(document,owner,agent,action,revision,expires_ms,selector) VALUES(?1,?2,?3,?4,1,?5,?6)
+             ON CONFLICT(document) DO UPDATE SET agent=excluded.agent,action=excluded.action,selector=excluded.selector,
              revision=grants.revision+1, expires_ms=excluded.expires_ms WHERE grants.owner=excluded.owner
-             RETURNING revision",params![document,user,agent,action.purpose(),expires_ms],|r|r.get(0))
+             RETURNING revision",params![document,user,agent,action.purpose(),expires_ms,action.selector()?],|r|r.get(0))
             .optional()?.ok_or(Error::Denied)?;
         tx.commit()?;
         Ok(revision)
@@ -485,6 +494,17 @@ impl ManagedBroker {
 
     /// Prepare a review without issuing authority or persisting proposed bytes.
     pub fn review(&mut self, caller: &Caller<'_>, edit: Edit<'_>) -> Result<Review> {
+        if edit.action.is_transfer() {
+            return Err(Error::Invalid);
+        }
+        self.review_bytes(caller, edit, None)
+    }
+    fn review_bytes(
+        &mut self,
+        caller: &Caller<'_>,
+        edit: Edit<'_>,
+        source: Option<[u8; 16]>,
+    ) -> Result<Review> {
         if edit.bytes.len() > MAX_BYTES || !valid_id(edit.operation) {
             return Err(Error::Invalid);
         }
@@ -504,6 +524,7 @@ impl ManagedBroker {
             base: edit.base,
             policy: grant.policy,
             digest: Sha256::digest(edit.bytes).into(),
+            source,
         };
         exact.validate(edit.bytes)?;
         if receipt(&tx, &exact.operation)?.is_some() {
@@ -554,7 +575,10 @@ impl ManagedBroker {
 
     pub fn revoke_approval(&mut self, p: &Proposal) -> Result<()> {
         let tx = self.store.begin()?;
-        if p.workspace != self.host.workspace || receipt(&tx, &p.operation)?.is_some() {
+        if p.workspace != self.host.workspace
+            || receipt(&tx, &p.operation)?.is_some()
+            || transfer::exists(&tx, &p.operation)?
+        {
             return Err(Error::Conflict);
         }
         let mut store = approvals(&self.host.root, &p.approval)?;
@@ -583,6 +607,18 @@ impl ManagedBroker {
         bytes: &[u8],
         approval_secret: &str,
     ) -> Result<i64> {
+        if p.action.is_transfer() {
+            return Err(Error::Invalid);
+        }
+        self.apply_bytes(caller, p, bytes, approval_secret)
+    }
+    fn apply_bytes(
+        &mut self,
+        caller: &Caller<'_>,
+        p: &Proposal,
+        bytes: &[u8],
+        approval_secret: &str,
+    ) -> Result<i64> {
         let auth = Auth {
             host: &self.host,
             caller,
@@ -599,10 +635,14 @@ impl ManagedBroker {
             proposal: p,
             proof: None,
         };
+        if matches!(p.action, Action::Export(_)) {
+            return transfer::status(&mut self.store, &mut self.journal, &auth);
+        }
         self.store.status(p, &auth, &mut self.journal)
     }
 
     pub fn reconcile(&mut self) -> Result<()> {
-        self.store.reconcile(&mut self.journal)
+        self.store.reconcile(&mut self.journal)?;
+        transfer::reconcile(&mut self.store, &mut self.journal)
     }
 }

@@ -13,7 +13,7 @@ pub(super) fn provision(root: &Path, create: bool) -> Result<File> {
         })
         .map_err(|_| Error::Storage)?;
     database_path(root)?;
-    for name in ["data", "approvals", "audit"] {
+    for name in ["data", "approvals", "audit", "inbox", "outbox", "staging"] {
         let child = root.join(name);
         if create {
             fs::create_dir(&child).map_err(|_| Error::Storage)?;

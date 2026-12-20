@@ -39,7 +39,7 @@ fn checked_snapshot(db: &Connection, workspace: [u8; 16], peer: &mut Endpoint) -
         return Err(Error::Denied);
     }
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM versions WHERE pending=1)",
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE pending=1 UNION ALL SELECT 1 FROM exports WHERE result IS NULL)",
         [],
         |r| r.get::<_, bool>(0),
     )? {

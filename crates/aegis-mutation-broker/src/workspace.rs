@@ -22,7 +22,7 @@ mod tests;
 pub const CONTRACT: u16 = 2;
 pub const MAX_BYTES: usize = 1024 * 1024;
 const APPLICATION: i32 = 0x41454757; // AEGW
-const SCHEMA: i32 = 2;
+const SCHEMA: i32 = 3;
 const DATABASE: &str = "documents.sqlite3";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +35,7 @@ pub enum Error {
     AuditUnavailable,
     Pending,
     UnknownOperation,
+    NotPublished,
     Incompatible,
     Storage,
 }
@@ -54,6 +55,8 @@ pub enum Action {
     Import,
     Edit,
     Restore(i64),
+    ImportFile(String),
+    Export(String),
 }
 
 /// Exact review material. A caller's proposal is never proof of approval.
@@ -72,6 +75,7 @@ pub struct Proposal {
     pub base: i64,
     pub policy: i64,
     pub digest: [u8; 32],
+    pub source: Option<[u8; 16]>,
 }
 
 impl Proposal {
@@ -95,8 +99,13 @@ impl Proposal {
         {
             return Err(Error::Invalid);
         }
+        if self.source.is_some() != matches!(self.action, Action::ImportFile(_)) {
+            return Err(Error::Invalid);
+        }
+        self.action.selector()?;
         match self.action {
-            Action::Import if self.base == 0 => Ok(()),
+            Action::Import | Action::ImportFile(_) if self.base == 0 => Ok(()),
+            Action::Export(_) if self.base > 0 => Ok(()),
             Action::Edit if self.base > 0 => Ok(()),
             Action::Restore(from) if from > 0 && from < self.base => Ok(()),
             _ => Err(Error::Invalid),
@@ -369,7 +378,7 @@ impl Workspace {
         }
         // A grant may have expired or been revoked while the journal flushed.
         proposal.authorize(&tx, auth, true)?;
-        let changed = if proposal.action == Action::Import {
+        let changed = if matches!(proposal.action, Action::Import | Action::ImportFile(_)) {
             tx.execute(
                 "INSERT INTO documents(id,owner,generation,policy) VALUES(?1,?2,1,?3)",
                 params![proposal.document, proposal.user, proposal.policy],
@@ -463,7 +472,7 @@ impl Workspace {
 
 fn preconditions(tx: &Transaction<'_>, p: &Proposal, bytes: &[u8]) -> Result<()> {
     if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM versions WHERE approval=?1)",
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE approval=?1 UNION ALL SELECT 1 FROM exports WHERE approval=?1)",
         [&p.approval],
         |r| r.get::<_, bool>(0),
     )? {
@@ -492,13 +501,20 @@ fn preconditions(tx: &Transaction<'_>, p: &Proposal, bytes: &[u8]) -> Result<()>
             return Err(Error::Conflict);
         }
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE document=?1 AND pending=1)",
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE document=?1 AND pending=1 UNION ALL SELECT 1 FROM exports WHERE document=?1 AND result IS NULL)",
             [&p.document],
             |r| r.get::<_, bool>(0),
         )? {
             return Err(Error::Pending);
         }
-    } else if p.action != Action::Import {
+    } else if !matches!(p.action, Action::Import | Action::ImportFile(_)) {
+        return Err(Error::Conflict);
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM exports WHERE operation=?1)",
+        [&p.operation],
+        |r| r.get::<_, bool>(0),
+    )? {
         return Err(Error::Conflict);
     }
     if let Action::Restore(from) = p.action {

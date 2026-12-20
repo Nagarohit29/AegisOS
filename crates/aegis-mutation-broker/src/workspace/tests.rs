@@ -41,6 +41,7 @@ fn proposal(id: &str, base: i64, bytes: &[u8]) -> Proposal {
     Proposal {
         contract: CONTRACT,
         workspace: [1; 16],
+        source: None,
         session: 1,
         user: "user".into(),
         agent: "agent".into(),

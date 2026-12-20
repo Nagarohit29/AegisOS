@@ -100,7 +100,7 @@ try {
         Stop-PilotRole 'coordinator'
         Stop-PilotRole 'audit'
     }
-    Write-Host 'managed_isolation=passed accounts=2 peer_access=denied binary_write=denied restart=verified restore=verified'
+    Write-Host 'managed_isolation=passed accounts=2 peer_access=denied binary_write=denied restart=verified restore=verified import=approved export=approved'
 }
 finally {
     foreach ($role in @('coordinator','audit')) {

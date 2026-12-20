@@ -506,3 +506,267 @@ fn restore_rejects_modified_or_stale_archives_before_installation() {
     assert_eq!(b.backup(&offline.0), Err(Error::AuditUnavailable));
     assert!(!offline.0.join("managed-backup").exists());
 }
+
+fn inbound() -> Action {
+    Action::ImportFile("input".into())
+}
+fn outbound() -> Action {
+    Action::Export("copy".into())
+}
+fn approve_file(
+    lab: &Lab,
+    b: &mut ManagedBroker,
+    action: Action,
+    op: &str,
+    base: i64,
+) -> (Proposal, IssuedApproval) {
+    let review = b
+        .review_transfer(&lab.caller(), "report", op, action, base)
+        .unwrap();
+    b.approve(&lab.caller(), review, Duration::from_secs(60))
+        .unwrap()
+}
+fn prepare_export(lab: &Lab, b: &mut ManagedBroker) -> (Proposal, IssuedApproval) {
+    lab.grant(b, Action::Import);
+    let (p, key) = lab.approve(b, import());
+    b.apply(&lab.caller(), &p, b"reviewed", &key.secret)
+        .unwrap();
+    lab.grant(b, outbound());
+    approve_file(lab, b, outbound(), "second", 1)
+}
+
+#[test]
+fn file_approvals_bind_source_identity_destination_and_version() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    let input = b.host.root.join("inbox/in-input.bin");
+    let output = b.host.root.join("outbox/out-copy.bin");
+    fs::write(&input, b"reviewed").unwrap();
+    lab.grant(&mut b, Action::Import);
+    assert!(matches!(
+        b.review_transfer(&lab.caller(), "report", "first", inbound(), 0),
+        Err(Error::Denied)
+    ));
+    lab.grant(&mut b, inbound());
+    let (p, key) = approve_file(&lab, &mut b, inbound(), "first", 0);
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &key.secret),
+        Err(Error::Invalid)
+    );
+    let old = input.with_file_name("previous.bin");
+    fs::rename(&input, &old).unwrap();
+    fs::write(&input, b"reviewed").unwrap();
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::Conflict)
+    );
+    fs::remove_file(&input).unwrap();
+    fs::rename(&old, &input).unwrap();
+    fs::write(&input, b"modified").unwrap();
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::Invalid)
+    );
+    fs::write(&input, b"reviewed").unwrap();
+    assert_eq!(b.transfer(&lab.caller(), &p, &key.secret), Ok(1));
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::CheckStatus)
+    );
+    assert!(matches!(
+        b.review_transfer(&lab.caller(), "report", "other", outbound(), 1),
+        Err(Error::Denied)
+    ));
+    lab.grant(&mut b, outbound());
+    assert!(matches!(
+        b.review_transfer(
+            &lab.caller(),
+            "report",
+            "other",
+            Action::Export("different".into()),
+            1
+        ),
+        Err(Error::Denied)
+    ));
+    let (p2, key2) = approve_file(&lab, &mut b, outbound(), "second", 1);
+    assert_eq!(
+        b.transfer(&lab.caller(), &p2, &key.secret),
+        Err(Error::Denied)
+    );
+    let mut changed = p2.clone();
+    changed.action = Action::Export("changed".into());
+    assert_eq!(
+        b.transfer(&lab.caller(), &changed, &key2.secret),
+        Err(Error::Denied)
+    );
+    assert!(!output.exists());
+    assert_eq!(b.transfer(&lab.caller(), &p2, &key2.secret), Ok(1));
+    assert_eq!(
+        b.transfer(&lab.caller(), &p2, &key2.secret),
+        Err(Error::CheckStatus)
+    );
+    assert_eq!(b.status(&lab.caller(), &p2), Ok(1));
+    assert_eq!(fs::read(&input).unwrap(), b"reviewed");
+    assert_eq!(fs::read(&output).unwrap(), b"reviewed");
+    assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(
+        b.store
+            .db
+            .query_row("SELECT count(*) FROM versions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(b);
+    let mut b = lab.connect(false).unwrap();
+    assert_eq!(b.status(&lab.caller(), &p2), Ok(1));
+    assert!(matches!(
+        b.review_transfer(&lab.caller(), "report", "third", outbound(), 1),
+        Err(Error::Conflict)
+    ));
+    let backup = Fixture::new();
+    let checkpoint = b.backup(&backup.0).unwrap();
+    let restored = Fixture::new();
+    recovery::restore_into(&backup.0, &restored.0, &checkpoint, &mut b.journal.endpoint).unwrap();
+    assert_eq!(
+        fs::read_dir(restored.0.join("managed-v2/outbox"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn invalid_slots_and_changed_destinations_are_never_written() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    for name in [
+        "",
+        "..",
+        "../file",
+        "file:ads",
+        "MixedCase",
+        "a/b",
+        r"c:\target",
+        "name.",
+    ] {
+        assert_eq!(
+            b.grant(
+                &lab.session,
+                "report",
+                Action::ImportFile(name.into()),
+                (now_unix_ms() + 60_000) as i64
+            ),
+            Err(Error::Invalid)
+        );
+    }
+    let (p, key) = prepare_export(&lab, &mut b);
+    let destination = b.host.root.join("outbox/out-copy.bin");
+    fs::write(&destination, b"existing").unwrap();
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::Conflict)
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"existing");
+    assert!(!approvals(&b.host.root, &p.approval).unwrap().list()[0].consumed);
+    fs::remove_file(&destination).unwrap();
+    b.revoke_approval(&p).unwrap();
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::Denied)
+    );
+    assert!(!destination.exists());
+}
+
+#[test]
+fn interrupted_exports_only_reconcile_the_observed_result() {
+    use transfer::Cut;
+    for cut in [Cut::Reserved, Cut::Published, Cut::Acknowledged] {
+        let lab = Lab::new();
+        let mut b = lab.connect(true).unwrap();
+        let (p, key) = prepare_export(&lab, &mut b);
+        b.journal.cut = Some(cut);
+        let destination = b.host.root.join("outbox/out-copy.bin");
+        assert_eq!(
+            b.transfer(&lab.caller(), &p, &key.secret),
+            Err(Error::Pending)
+        );
+        assert_eq!(b.backup(&lab.dir.0), Err(Error::Pending));
+        let published = cut != Cut::Reserved;
+        assert_eq!(destination.exists(), published);
+        if cut == Cut::Acknowledged {
+            fs::remove_file(&destination).unwrap();
+        }
+        drop(b);
+        let mut b = lab.connect(false).unwrap();
+        b.reconcile().unwrap();
+        b.reconcile().unwrap();
+        let expected = if published {
+            Ok(1)
+        } else {
+            Err(Error::NotPublished)
+        };
+        assert_eq!(b.status(&lab.caller(), &p), expected);
+        assert_eq!(
+            b.transfer(&lab.caller(), &p, &key.secret),
+            Err(Error::CheckStatus)
+        );
+        assert!(approvals(&b.host.root, &p.approval).unwrap().list()[0].consumed);
+        if cut == Cut::Published {
+            assert_eq!(fs::read(&destination).unwrap(), b"reviewed");
+            fs::remove_file(&destination).unwrap();
+        }
+        drop(b);
+        let mut b = lab.connect(false).unwrap();
+        b.reconcile().unwrap();
+        assert_eq!(b.status(&lab.caller(), &p), expected);
+        assert!(!destination.exists());
+        let Endpoint::Isolated(log) = &b.journal.endpoint else {
+            panic!()
+        };
+        assert_eq!(log.anchor().sequence, 4);
+    }
+}
+
+#[test]
+fn unknown_publication_stays_pending_without_recreating_the_file() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    let (p, key) = prepare_export(&lab, &mut b);
+    b.journal.cut = Some(transfer::Cut::Published);
+    assert_eq!(
+        b.transfer(&lab.caller(), &p, &key.secret),
+        Err(Error::Pending)
+    );
+    let output = b.host.root.join("outbox/out-copy.bin");
+    let collected = lab.dir.0.join("collected.bin");
+    fs::rename(&output, &collected).unwrap();
+    drop(b);
+    let mut b = lab.connect(false).unwrap();
+    assert_eq!(b.reconcile(), Err(Error::Pending));
+    assert_eq!(b.status(&lab.caller(), &p), Err(Error::Pending));
+    assert!(!output.exists());
+    fs::rename(&collected, &output).unwrap();
+    b.reconcile().unwrap();
+    assert_eq!(b.status(&lab.caller(), &p), Ok(1));
+}
+
+#[test]
+fn oversized_or_multiply_linked_inbox_files_are_refused() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    let path = b.host.root.join("inbox/in-input.bin");
+    lab.grant(&mut b, inbound());
+    fs::write(&path, vec![9; MAX_BYTES + 1]).unwrap();
+    assert!(matches!(
+        b.review_transfer(&lab.caller(), "report", "first", inbound(), 0),
+        Err(Error::Invalid)
+    ));
+    fs::write(&path, b"reviewed").unwrap();
+    let link = b.host.root.join("inbox/another.bin");
+    fs::hard_link(&path, &link).unwrap();
+    assert!(matches!(
+        b.review_transfer(&lab.caller(), "report", "first", inbound(), 0),
+        Err(Error::Invalid)
+    ));
+    assert_eq!(fs::read(&link).unwrap(), b"reviewed");
+}

@@ -505,7 +505,11 @@ fn validate_binding(binding: &ApprovalBinding) -> Result<(), ApprovalError> {
             && is_hex(&binding.plan_hash, 64)
             && matches!(
                 binding.action.as_str(),
-                "managed_import" | "managed_edit" | "managed_restore"
+                "managed_import"
+                    | "managed_edit"
+                    | "managed_restore"
+                    | "managed_file_import"
+                    | "managed_export"
             )
             && binding.source_path.is_none()
             && binding.destination_path.is_none()

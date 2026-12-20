@@ -16,7 +16,7 @@ mod pilot {
         service,
     };
     use aegis_core::{Capability, now_unix_ms};
-    use aegis_mutation_broker::workspace::{Action, CONTRACT, Caller, Edit, ManagedBroker};
+    use aegis_mutation_broker::workspace::{Action, CONTRACT, Caller, ManagedBroker};
     use aegis_runtime::{agent_store::AgentStore, session_context::SessionContext};
     use std::{fs, io, path::Path, sync::atomic::Ordering, time::Duration};
 
@@ -60,32 +60,36 @@ mod pilot {
                 session: &session,
                 contract: CONTRACT,
             };
-            broker
-                .grant(
-                    &session,
-                    "report",
-                    Action::Import,
-                    (now_unix_ms() + 120000) as i64,
-                )
-                .map_err(failure)?;
-            let edit = Edit {
-                document: "report",
-                operation: "first",
-                action: Action::Import,
-                base: 0,
-                bytes: b"synthetic",
-            };
-            let review = broker.review(&caller, edit).map_err(failure)?;
-            let (p, key) = broker
-                .approve(&caller, review, Duration::from_secs(60))
-                .map_err(failure)?;
-            check(
+            let inbox = root.join("managed-v2/inbox/in-received.bin");
+            let outbox = root.join("managed-v2/outbox/out-approved.bin");
+            fs::write(&inbox, b"synthetic")?;
+            for (action, op, base) in [
+                (Action::ImportFile("received".into()), "first", 0),
+                (Action::Export("approved".into()), "second", 1),
+            ] {
+                check(
+                    broker
+                        .review_transfer(&caller, "report", op, action.clone(), base)
+                        .is_err(),
+                )?;
                 broker
-                    .apply(&caller, &p, b"synthetic", &key.secret)
-                    .map_err(failure)?
-                    == 1,
-            )?;
-            check(broker.status(&caller, &p).map_err(failure)? == 1)?;
+                    .grant(
+                        &session,
+                        "report",
+                        action.clone(),
+                        (now_unix_ms() + 120000) as i64,
+                    )
+                    .map_err(failure)?;
+                let review = broker
+                    .review_transfer(&caller, "report", op, action, base)
+                    .map_err(failure)?;
+                let (p, key) = broker
+                    .approve(&caller, review, Duration::from_secs(60))
+                    .map_err(failure)?;
+                check(broker.transfer(&caller, &p, &key.secret).map_err(failure)? == 1)?;
+                check(broker.status(&caller, &p).map_err(failure)? == 1)?;
+            }
+            check(fs::read(inbox)? == b"synthetic" && fs::read(outbox)? == b"synthetic")?;
         }
         broker.reconcile().map_err(failure)?;
         if mode == "open" {
@@ -96,7 +100,14 @@ mod pilot {
             )?;
         }
         let anchor = isolated::Client::connect(pair)?.anchor()?;
-        check(anchor.completed == 1 && anchor.sequence == 2)
+        if mode == "restore" {
+            check(
+                fs::read_dir(active.join("managed-v2/outbox"))?
+                    .next()
+                    .is_none(),
+            )?;
+        }
+        check(anchor.completed == 2 && anchor.sequence == 4)
     }
 
     pub fn run() -> io::Result<()> {
