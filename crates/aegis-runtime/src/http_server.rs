@@ -383,12 +383,31 @@ where
     // Wait asynchronously so a slow journal cannot stall socket I/O. Await
     // the slot before spawning so there is at most one blocking job, even if
     // a connection times out while that job is completing its audit pair.
+    #[cfg(feature = "soak-timings")]
+    let queued = Instant::now();
     let slot = Arc::clone(&gateway_session.dispatch).lock_owned().await;
+    #[cfg(feature = "soak-timings")]
+    let admitted = Instant::now();
     let directory = store_directory.to_owned();
     let token = zeroize::Zeroizing::new(token.to_owned());
     let gateway = gateway_session.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
+        #[cfg(feature = "soak-timings")]
+        {
+            use std::io::Write;
+            // Durations only. No request IDs, peer addresses or credentials.
+            let worker_wait = admitted.elapsed();
+            let _ = writeln!(
+                io::stdout(),
+                "soak_wait_us={} {} {}",
+                CONNECTION_TIMEOUT
+                    .saturating_sub(deadline.saturating_duration_since(queued))
+                    .as_micros(),
+                admitted.saturating_duration_since(queued).as_micros(),
+                worker_wait.as_micros(),
+            );
+        }
         dispatch_read(
             &directory,
             &token,

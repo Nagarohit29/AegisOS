@@ -308,9 +308,15 @@ class SoakTimings(unittest.TestCase):
     def test_service_report_separates_dispatch_from_waiting(self):
         sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
                   b"gateway_connection_us=1234 30000 1000 28500 200 0\n")
+        self.gateway += b"soak_wait_us=100 1600 50\n"
         self.assertEqual(timings.main(["--connections"], io.BytesIO(self.gateway + sample)), 0)
         report = self.output.getvalue()
         self.assertIn("soak_timing=before_dispatch samples=1 p50_ms=2.000", report)
+        self.assertIn("soak_timing=before_queue samples=1 p50_ms=0.100", report)
+        self.assertIn("soak_timing=dispatch_queue samples=1 p50_ms=1.600", report)
+        self.assertIn("soak_timing=worker_wait samples=1 p50_ms=0.050", report)
+        self.assertIn("soak_timing=pipe_connect samples=2 p50_ms=1.000", report)
+        self.assertIn("soak_timing=pipe_exchange samples=2 p50_ms=11.000", report)
         self.assertIn("soak_timing=dispatch samples=1 p50_ms=21.000", report)
         self.assertNotIn("private", report)
 
@@ -327,6 +333,11 @@ class SoakTimings(unittest.TestCase):
         self.assertEqual(timings.main(["--connections"], io.BytesIO(failure + denied)), 1)
         self.assertIn("client_phase=headers exit=complete client_status=0 gateway_status=401",
                       self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_malformed_wait_diagnostics_do_not_disclose_input(self):
+        for line in (b"soak_wait_us=1 2", b"soak_wait_us=1 private 3", b"soak_wait_us=1 2 -3"):
+            self.assertEqual(timings.main(["--connections"], io.BytesIO(line)), 1)
         self.assertNotIn("private", self.output.getvalue())
 
     def test_reused_ports_are_never_correlated_by_guessing(self):

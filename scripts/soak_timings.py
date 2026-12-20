@@ -5,8 +5,8 @@ from collections import Counter
 
 
 def samples(stream):
-    stores, pipes, routes, clients, connections = [], [], [], [], []
-    groups = {b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
+    stores, pipes, routes, clients, connections, waits = [], [], [], [], [], []
+    groups = {b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
               b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
     for line in stream:
         marker, _, values = line.rstrip(b"\r\n").partition(b"=")
@@ -17,7 +17,7 @@ def samples(stream):
         if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
             raise ValueError("invalid timing record")
         rows.append(tuple(map(int, fields)))
-    return stores, pipes, routes, clients, connections
+    return stores, pipes, routes, clients, connections, waits
 
 
 def report(stage, values):
@@ -80,7 +80,7 @@ def connection_summary(clients, connections):
 
 
 def summarize(stream, expected, *, require_connections=False):
-    stores, pipes, routes, clients, connections = samples(stream)
+    stores, pipes, routes, clients, connections, waits = samples(stream)
     valid = True
     if require_connections or clients or connections:
         valid = connection_summary(clients, connections)
@@ -89,6 +89,7 @@ def summarize(stream, expected, *, require_connections=False):
         valid = valid and sum(row[-1] == 0 and row[4] == 200 for row in connections) == expected
         valid = valid and all(row[-1] in (0, 1) for row in connections)
     for rows, names in (
+        (waits, ("before_queue", "dispatch_queue", "worker_wait")),
         (stores, ("prepare", "intent", "record", "commit")),
         (pipes, ("connect", "exchange")),
         (routes, ("before_dispatch", "dispatch")),
@@ -120,7 +121,14 @@ def summarize(stream, expected, *, require_connections=False):
 def main(args, stream):
     try:
         if args == ["--connections"]:
-            _, _, routes, clients, connections = samples(stream)
+            _, pipes, routes, clients, connections, waits = samples(stream)
+            # Preserve partial evidence when the child exits on a timeout.
+            # Each pipe sample is one append, not an entire HTTP request.
+            report("before_queue", (row[0] for row in waits))
+            report("dispatch_queue", (row[1] for row in waits))
+            report("worker_wait", (row[2] for row in waits))
+            report("pipe_connect", (row[0] for row in pipes))
+            report("pipe_exchange", (row[1] for row in pipes))
             # Installed service runs do not expose storage timings. The
             # gateway still distinguishes admission/queueing from dispatch.
             report("before_dispatch", (row[0] for row in routes))
