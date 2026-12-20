@@ -33,6 +33,15 @@ use std::cell::Cell;
 #[cfg(test)]
 std::thread_local! {
     static HEAD_PERSIST_FAILURE_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    static FAIL_RECORD_SYNC: Cell<bool> = const { Cell::new(false) };
+}
+
+fn sync_record(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RECORD_SYNC.with(|fail| fail.replace(false)) {
+        return Err(io::Error::other("injected journal sync failure"));
+    }
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -236,7 +245,7 @@ impl AuditStore {
             ));
         }
         file.write_all(&bytes)?;
-        file.sync_all()?;
+        sync_record(&file)?;
         #[cfg(feature = "soak-timings")]
         let recorded = started.elapsed();
 
@@ -374,9 +383,10 @@ impl AuditStore {
             }
             return Ok(());
         };
-        if pending.sequence != self.head.sequence + 1
+        if Some(pending.sequence) != self.head.sequence.checked_add(1)
             || pending.byte_offset != self.head.byte_offset
             || pending.record_len == 0
+            || pending.record_len > MAX_RECORD_BYTES as u64
         {
             return Err(invalid_data("invalid pending append checkpoint"));
         }
@@ -389,20 +399,24 @@ impl AuditStore {
                 "journal is shorter than pending append offset",
             ));
         }
-        if actual_len == pending.byte_offset || actual_len < expected_end {
-            let path = self.segment_path(self.head.segment_id);
-            let file = OpenOptions::new().write(true).open(path)?;
-            file.set_len(pending.byte_offset)?;
-            file.sync_all()?;
-            self.head.pending = None;
-            return self.persist_head();
-        }
         if actual_len > expected_end {
             return Err(invalid_data("unexpected bytes follow pending audit append"));
         }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.segment_path(self.head.segment_id))?;
+        if file.metadata()?.len() != actual_len {
+            return Err(invalid_data("segment length changed during recovery"));
+        }
+        let mut recovered = self.head.clone();
+        recovered.pending = None;
+        if actual_len < expected_end {
+            file.set_len(pending.byte_offset)?;
+            sync_record(&file)?;
+            return self.publish_recovery(recovered);
+        }
 
-        let path = self.segment_path(self.head.segment_id);
-        let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(pending.byte_offset))?;
         let mut bytes = vec![0_u8; pending.record_len as usize];
         file.read_exact(&mut bytes)?;
@@ -426,11 +440,24 @@ impl AuditStore {
         if !constant_time_eq(expected_mac.as_bytes(), envelope.mac.as_bytes()) {
             return Err(invalid_data("pending audit record authentication failed"));
         }
-        self.head.sequence = envelope.sequence;
-        self.head.byte_offset = expected_end;
-        self.head.last_mac = envelope.mac;
-        self.head.pending = None;
-        self.persist_head()
+        // A complete authenticated record may only be in the OS cache if the
+        // original process stopped between write_all and a successful sync.
+        sync_record(&file)?;
+        recovered.sequence = envelope.sequence;
+        recovered.byte_offset = expected_end;
+        recovered.last_mac = envelope.mac;
+        self.publish_recovery(recovered)
+    }
+
+    fn publish_recovery(&mut self, recovered: Head) -> io::Result<()> {
+        let pending = std::mem::replace(&mut self.head, recovered);
+        if let Err(error) = self.persist_head() {
+            // Retain the intent even if replacement succeeded but the final
+            // directory sync failed. A retry must re-verify before appending.
+            self.head = pending;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn verify_active_segment(&self) -> io::Result<u64> {
@@ -997,6 +1024,75 @@ mod tests {
             .unwrap()
             .sync_all()
             .unwrap();
+    }
+
+    #[test]
+    fn pending_recovery_retries_record_sync_before_promotion() {
+        let dir = temp_dir("retry-sync");
+        let key = [0x41; 32];
+        let mut store = AuditStore::open(&dir, key).unwrap();
+        store.append(&event("acknowledged")).unwrap();
+        FAIL_RECORD_SYNC.with(|fail| fail.set(true));
+        assert!(store.append(&event("uncertain")).is_err());
+        let pending = fs::read(dir.join("head.json")).unwrap();
+        assert_eq!(store.sequence(), 1);
+        assert!(store.head.pending.is_some());
+        drop(store);
+
+        // A complete record can still be readable in the filesystem cache.
+        FAIL_RECORD_SYNC.with(|fail| fail.set(true));
+        assert!(AuditStore::open(&dir, key).is_err());
+        assert_eq!(fs::read(dir.join("head.json")).unwrap(), pending);
+        let mut store = AuditStore::open(&dir, key).unwrap();
+        assert_eq!(store.sequence(), 2);
+        store.append(&event("subsequent")).unwrap();
+        drop(store);
+        assert_eq!(AuditStore::open(&dir, key).unwrap().sequence(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_recovery_keeps_intent_when_checkpoint_publication_fails() {
+        for partial in [false, true] {
+            let dir = temp_dir("retry-head");
+            let key = [0x42; 32];
+            let mut store = AuditStore::open(&dir, key).unwrap();
+            store.append(&event("first")).unwrap();
+            let first_mac = store.head_mac().to_owned();
+            fail_head_persist_after_for_test(1);
+            assert!(store.append(&event("second")).is_err());
+            if partial {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(store.segment_path(1))
+                    .unwrap();
+                file.set_len(store.head.byte_offset + 1).unwrap();
+            }
+            let pending = fs::read(dir.join("head.json")).unwrap();
+            fail_head_persist_after_for_test(0);
+            assert!(store.append(&event("blocked")).is_err());
+            assert_eq!(fs::read(dir.join("head.json")).unwrap(), pending);
+            assert_eq!(store.sequence(), 1);
+            assert_eq!(store.head_mac(), first_mac);
+            assert!(store.head.pending.is_some());
+            store.append(&event("next")).unwrap();
+            drop(store);
+            let mut ids = Vec::new();
+            let mut reopened = AuditStore::open(&dir, key).unwrap();
+            reopened
+                .visit_committed(|record| {
+                    ids.push(record.request_id.clone());
+                    Ok(())
+                })
+                .unwrap();
+            if partial {
+                assert_eq!(ids, ["first", "next"]);
+            } else {
+                assert_eq!(ids, ["first", "second", "next"]);
+            }
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
