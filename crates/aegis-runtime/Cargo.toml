@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+managed-approvals = []
 experimental-txf = ["aegis-windows/experimental-txf"]
 soak-timings = ["aegis-audit/soak-timings"]
 

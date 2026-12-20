@@ -224,6 +224,14 @@ impl PolicyEngine {
         self.agents.remove(id).is_some()
     }
 
+    /// A registered, enabled agent may be considered for a separate grant.
+    /// This check alone never authorizes a capability.
+    pub fn agent_is_enabled(&self, agent_id: &str) -> bool {
+        self.agents
+            .get(agent_id)
+            .is_some_and(|policy| policy.enabled)
+    }
+
     pub fn filesystem_roots_for(&self, agent_id: &str) -> Option<Vec<PathBuf>> {
         self.agents
             .get(agent_id)

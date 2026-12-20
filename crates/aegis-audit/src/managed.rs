@@ -25,6 +25,7 @@ pub enum Step {
     Intent,
     Complete,
     Verify,
+    HasIntent,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +127,14 @@ impl Ledger {
         })
     }
 
+    /// Used once during the database/journal consistency check at startup.
+    pub fn completed_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.completed)
+            .count()
+    }
+
     /// Reject an intent already completed, even if an old database copy is
     /// supplied. Verification may observe an existing pair but never create one.
     pub fn confirm(&mut self, step: Step, record: &Record) -> io::Result<bool> {
@@ -140,6 +149,7 @@ impl Ledger {
             (Step::Intent, None) => AuditPhase::Authorization,
             (Step::Intent, Some(prior)) => return Ok(!prior.completed),
             (Step::Verify, Some(prior)) => return Ok(prior.completed),
+            (Step::HasIntent, Some(_)) => return Ok(true),
             (Step::Complete, Some(prior)) if prior.completed => return Ok(true),
             (Step::Complete, Some(_)) => AuditPhase::Execution,
             (_, None) => return Ok(false),

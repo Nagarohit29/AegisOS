@@ -79,7 +79,7 @@ pub fn serve() -> io::Result<()> {
     }
     let key = protected_key::load_or_create(dir)?;
     let mut ledger = Ledger::open(AuditStore::open(dir, key)?, open.workspace)?;
-    send(&mut output, &open.workspace)?;
+    send(&mut output, &(open.workspace, ledger.completed_count()))?;
     loop {
         let request: Request = receive(&mut input)?;
         let confirmed = ledger.confirm(request.step, &request.record)?;
@@ -94,6 +94,7 @@ type Exchange = (Request, SyncSender<bool>);
 pub struct Client {
     child: Child,
     sender: SyncSender<Exchange>,
+    initial_completions: usize,
 }
 
 impl Client {
@@ -116,7 +117,11 @@ impl Client {
         let mut input = child.stdout.take().expect("piped stdout");
         let mut output = child.stdin.take().expect("piped stdin");
         let (sender, receiver) = mpsc::sync_channel::<Exchange>(1);
-        let client = Self { child, sender };
+        let mut client = Self {
+            child,
+            sender,
+            initial_completions: 0,
+        };
         let (ready, wait) = mpsc::sync_channel(1);
         let hello = Open {
             version: 2,
@@ -127,12 +132,13 @@ impl Client {
         std::thread::Builder::new()
             .name("managed-audit".into())
             .spawn(move || {
-                if send(&mut output, &hello).is_err()
-                    || receive::<[u8; 16]>(&mut input).ok() != Some(workspace)
-                {
+                if send(&mut output, &hello).is_err() {
                     return;
                 }
-                if ready.send(()).is_err() {
+                let Ok((peer, completed)) = receive::<([u8; 16], usize)>(&mut input) else {
+                    return;
+                };
+                if peer != workspace || ready.send(completed).is_err() {
                     return;
                 }
                 for (request, respond) in receiver {
@@ -147,9 +153,14 @@ impl Client {
                     }
                 }
             })?;
-        wait.recv_timeout(TIMEOUT)
+        client.initial_completions = wait
+            .recv_timeout(TIMEOUT)
             .map_err(|_| io::Error::other("workspace journal unavailable"))?;
         Ok(client)
+    }
+
+    pub fn initial_completions(&self) -> usize {
+        self.initial_completions
     }
 
     pub fn confirm(&mut self, step: Step, record: &Record) -> bool {

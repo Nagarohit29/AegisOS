@@ -14,6 +14,8 @@ const MAX_APPROVAL_RECORDS: usize = 256;
 pub enum ApprovalScope {
     ApprovedRoots,
     BroaderUserFiles,
+    #[cfg(feature = "managed-approvals")]
+    ManagedDocument,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,14 +312,14 @@ impl ApprovalStore {
         PendingApproval::reserve()?.issue_persisted(self, binding, now_unix_ms, ttl_ms)
     }
 
-    pub fn consume(
-        &mut self,
+    fn verify_unused(
+        &self,
         id: &str,
         secret: &str,
         expected: &ApprovalBinding,
         now_unix_ms: u128,
-    ) -> Result<(), ApprovalError> {
-        let record = self.records.get_mut(id).ok_or(ApprovalError::NotFound)?;
+    ) -> Result<u128, ApprovalError> {
+        let record = self.records.get(id).ok_or(ApprovalError::NotFound)?;
         let provided_hash: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         if !bool::from(record.secret_hash.ct_eq(&provided_hash)) {
             return Err(ApprovalError::InvalidSecret);
@@ -331,7 +333,72 @@ impl ApprovalStore {
         if &record.binding != expected {
             return Err(ApprovalError::BindingMismatch);
         }
+        Ok(record.expires_at_unix_ms)
+    }
+
+    /// Check an exact managed approval without consuming it. The workspace
+    /// receipt is the atomic one-use record. The administrative marker follows
+    /// a successful commit and can be restored from an undelivered receipt.
+    #[cfg(feature = "managed-approvals")]
+    pub fn verify_managed(
+        &self,
+        id: &str,
+        secret: &str,
+        expected: &ApprovalBinding,
+        now_ms: u128,
+    ) -> Result<u128, ApprovalError> {
+        if expected.scope != ApprovalScope::ManagedDocument || self.directory.is_none() {
+            return Err(ApprovalError::InvalidBinding);
+        }
+        self.verify_unused(id, secret, expected, now_ms)
+    }
+
+    /// Called by the trusted receipt reconciler. Do not expose to a peer.
+    #[cfg(feature = "managed-approvals")]
+    pub fn mark_managed_committed(&mut self, id: &str, plan_hash: &str) -> io::Result<()> {
+        let directory = self
+            .directory
+            .as_deref()
+            .ok_or_else(|| io::Error::other("persistent store required"))?;
+        if !is_hex(id, 32) || !is_hex(plan_hash, 64) {
+            return Err(io::Error::other("invalid managed receipt"));
+        }
+        // A revocation after commit is terminal too. Never reactivate it.
+        if marker_exists(directory, id, "revoked")? {
+            return Ok(());
+        }
+        let record = self
+            .records
+            .get_mut(id)
+            .ok_or_else(|| io::Error::other("missing managed approval"))?;
+        if record.binding.scope != ApprovalScope::ManagedDocument
+            || record.binding.plan_hash != plan_hash
+        {
+            return Err(io::Error::other("managed receipt mismatch"));
+        }
+        if !marker_exists(directory, id, "consumed")? {
+            create_marker(directory, id, "consumed")?;
+        }
         record.consumed = true;
+        Ok(())
+    }
+
+    pub fn consume(
+        &mut self,
+        id: &str,
+        secret: &str,
+        expected: &ApprovalBinding,
+        now_unix_ms: u128,
+    ) -> Result<(), ApprovalError> {
+        #[cfg(feature = "managed-approvals")]
+        if expected.scope == ApprovalScope::ManagedDocument {
+            return Err(ApprovalError::InvalidBinding);
+        }
+        self.verify_unused(id, secret, expected, now_unix_ms)?;
+        self.records
+            .get_mut(id)
+            .ok_or(ApprovalError::NotFound)?
+            .consumed = true;
         Ok(())
     }
 
@@ -430,6 +497,39 @@ impl ApprovalStore {
 }
 
 fn validate_binding(binding: &ApprovalBinding) -> Result<(), ApprovalError> {
+    #[cfg(feature = "managed-approvals")]
+    if binding.scope == ApprovalScope::ManagedDocument {
+        let valid = valid_text(&binding.agent_id, 128)
+            && binding.user_sid.starts_with("S-1-")
+            && valid_text(&binding.user_sid, 128)
+            && is_hex(&binding.plan_hash, 64)
+            && matches!(
+                binding.action.as_str(),
+                "managed_import" | "managed_edit" | "managed_restore"
+            )
+            && binding.source_path.is_none()
+            && binding.destination_path.is_none()
+            && binding.source_identity.is_none()
+            && binding
+                .destination_identity
+                .as_deref()
+                .is_some_and(|id| valid_text(id, 184))
+            && binding
+                .staged_artifact_id
+                .as_deref()
+                .is_some_and(|id| valid_text(id, 184))
+            && binding
+                .staged_artifact_hash
+                .as_deref()
+                .is_some_and(|hash| is_hex(hash, 64))
+            && binding
+                .staged_artifact_len
+                .is_some_and(|n| n <= 1024 * 1024)
+            && binding.approval_level == "user"
+            && !binding.protected_os
+            && binding.conflict.is_none();
+        return valid.then_some(()).ok_or(ApprovalError::InvalidBinding);
+    }
     if !valid_text(&binding.agent_id, 128)
         || !binding.user_sid.starts_with("S-1-")
         || !valid_text(&binding.user_sid, 128)
