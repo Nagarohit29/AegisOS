@@ -355,13 +355,20 @@ impl ManagedBroker {
     ) -> Result<Self> {
         database_path(agents)?;
         let root = parent.join("managed-v2");
-        let pin = access::provision(&root, create)?;
+        let pin = access::provision(&root, create).inspect_err(|_e| {
+            #[cfg(test)]
+            eprintln!("workspace_stage=directory category={_e:?}");
+        })?;
         let data = root.join("data");
         let store = if create {
-            Workspace::create(&data)?
+            Workspace::create(&data)
         } else {
-            Workspace::open(&data)?
-        };
+            Workspace::open(&data)
+        }
+        .inspect_err(|_e| {
+            #[cfg(test)]
+            eprintln!("workspace_stage=database category={_e:?}");
+        })?;
         let workspace = store.db.query_row(
             "SELECT id FROM workspace_identity WHERE singleton=1",
             [],

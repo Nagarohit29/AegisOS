@@ -6,7 +6,12 @@ use std::path::Path;
 
 pub(super) fn provision(root: &Path, create: bool) -> Result<File> {
     database_path(root.parent().ok_or(Error::Invalid)?)?;
-    let handle = protect(root, create).map_err(|_| Error::Storage)?;
+    let handle = protect(root, create)
+        .inspect_err(|_e| {
+            #[cfg(test)]
+            eprintln!("workspace_directory_check={_e}");
+        })
+        .map_err(|_| Error::Storage)?;
     database_path(root)?;
     for name in ["data", "approvals", "audit"] {
         let child = root.join(name);
@@ -39,17 +44,51 @@ fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW,
-        ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, SECURITY_ATTRIBUTES,
+        ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, IsValidAcl, PSECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, READ_CONTROL,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, READ_CONTROL,
     };
+
+    // Only called with an owned descriptor returned by Windows. Require a
+    // protected, present, non-null DACL. Compare full binary ACEs so account
+    // aliases and descriptor bookkeeping flags do not affect the decision.
+    unsafe fn permissions(sd: PSECURITY_DESCRIPTOR) -> io::Result<Vec<Vec<u8>>> {
+        let (mut control, mut revision) = (0, 0);
+        let (mut present, mut defaulted, mut acl) = (0, 0, null_mut());
+        // SAFETY: Windows validates the ACL before any ACE pointer is used.
+        // Each ACE is copied while the original descriptor is alive.
+        unsafe {
+            if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+                || GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if control & SE_DACL_PROTECTED == 0
+                || present == 0
+                || acl.is_null()
+                || IsValidAcl(acl) == 0
+                || (*acl).AceCount != 2
+            {
+                return Err(io::Error::other("invalid protected DACL"));
+            }
+            let mut entries = Vec::new();
+            for index in 0..2 {
+                let mut ptr = null_mut();
+                if GetAce(acl, index, &mut ptr) == 0 || ptr.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let len = (*ptr.cast::<ACE_HEADER>()).AceSize as usize;
+                entries.push(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec());
+            }
+            Ok(entries)
+        }
+    }
 
     let path: Vec<_> = root.as_os_str().encode_wide().chain(Some(0)).collect();
     if path.len() < 5
@@ -66,36 +105,35 @@ fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     }
     let sid = aegis_audit::identity::current_process_sid()?;
     let rules = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})");
-    if create {
-        let sddl: Vec<u16> = rules.encode_utf16().chain(Some(0)).collect();
-        let mut sd = null_mut();
-        // SAFETY: both strings are terminated. The descriptor remains valid
-        // through creation and is released on success and failure.
-        unsafe {
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &mut sd,
-                null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let security = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd,
-                bInheritHandle: 0,
-            };
-            let created = CreateDirectoryW(path.as_ptr(), &security);
-            let error = io::Error::last_os_error();
-            LocalFree(sd);
-            if created == 0 {
-                return Err(error);
-            }
+    let sddl: Vec<u16> = rules.encode_utf16().chain(Some(0)).collect();
+    let mut sd = null_mut();
+    // SAFETY: terminated strings and a Windows-owned reference descriptor.
+    // Release the descriptor on both success and error.
+    let expected = unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
         }
-    }
+        let security = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let result = if create && CreateDirectoryW(path.as_ptr(), &security) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            permissions(sd)
+        };
+        LocalFree(sd);
+        result?
+    };
     let file = fs::OpenOptions::new()
-        .access_mode(READ_CONTROL)
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(root)?;
@@ -105,10 +143,8 @@ fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     }
     let mut descriptor = vec![0u32; 16384];
     let mut count = 0;
-    let mut text = null_mut();
-    let mut len = 0;
-    // SAFETY: valid handle, aligned bounded output buffer and a Windows-owned
-    // string with its returned length. No user text is interpolated into SDDL.
+    // SAFETY: the handle and the aligned descriptor buffer stay alive
+    // throughout the access check.
     let actual = unsafe {
         if GetKernelObjectSecurity(
             file.as_raw_handle(),
@@ -117,22 +153,13 @@ fn protect(root: &Path, create: bool) -> std::io::Result<File> {
             (descriptor.len() * 4) as u32,
             &mut count,
         ) == 0
-            || ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor.as_mut_ptr().cast(),
-                1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                &mut len,
-            ) == 0
         {
             return Err(io::Error::last_os_error());
         }
-        let actual = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize));
-        LocalFree(text.cast());
-        actual
+        permissions(descriptor.as_mut_ptr().cast())?
     };
-    if actual.trim_end_matches('\0') != rules {
-        return Err(io::Error::other("workspace DACL mismatch"));
+    if actual != expected {
+        return Err(io::Error::other("workspace ACE mismatch"));
     }
     Ok(file)
 }

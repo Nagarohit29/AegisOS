@@ -42,7 +42,9 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(_error: rusqlite::Error) -> Self {
+        #[cfg(test)]
+        eprintln!("workspace_sqlite_code={:?}", _error.sqlite_error_code());
         Self::Storage
     }
 }
