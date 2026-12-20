@@ -88,6 +88,15 @@ struct HeadUnsigned<'a> {
     pending: &'a Option<PendingAppend>,
 }
 
+// Zero-sized in ordinary builds. Keep timings local to this publication so
+// recovery and rotation cannot be mistaken for an append's two checkpoints.
+struct CheckpointTiming {
+    #[cfg(feature = "soak-timings")]
+    flush: std::time::Duration,
+    #[cfg(feature = "soak-timings")]
+    publish: std::time::Duration,
+}
+
 /// A bounded-segment HMAC journal. Callers must provide a secret key obtained
 /// from a broker-protected key store; never accept a key from the gateway.
 pub struct AuditStore {
@@ -195,7 +204,14 @@ impl AuditStore {
             ));
         }
 
-        let current_count = self.verify_active_segment()?;
+        #[cfg(feature = "soak-timings")]
+        let opening = started.elapsed();
+        let segment = File::open(self.segment_path(self.head.segment_id))?;
+        #[cfg(feature = "soak-timings")]
+        let opened = started.elapsed();
+        let current_count = self.verify_active_segment(segment)?;
+        #[cfg(feature = "soak-timings")]
+        let verified = started.elapsed();
         if current_count >= self.segment_records {
             self.rotate_segment()?;
         }
@@ -231,7 +247,7 @@ impl AuditStore {
         });
         #[cfg(feature = "soak-timings")]
         let prepared = started.elapsed();
-        self.persist_head()?;
+        let _intent = self.persist_head()?;
         #[cfg(feature = "soak-timings")]
         let intended = started.elapsed();
         let pending_head = self.head.clone();
@@ -245,6 +261,8 @@ impl AuditStore {
             ));
         }
         file.write_all(&bytes)?;
+        #[cfg(feature = "soak-timings")]
+        let written = started.elapsed();
         sync_record(&file)?;
         #[cfg(feature = "soak-timings")]
         let recorded = started.elapsed();
@@ -257,20 +275,26 @@ impl AuditStore {
             .ok_or_else(|| io::Error::other("audit offset exhausted"))?;
         self.head.last_mac = envelope.mac;
         self.head.pending = None;
-        if let Err(error) = self.persist_head() {
+        let _commit = self.persist_head().inspect_err(|_| {
             self.head = pending_head;
-            return Err(error);
-        }
+        })?;
         // Only the isolated timing build emits durations. A diagnostic write
         // must never change the result of an already committed append.
         #[cfg(feature = "soak-timings")]
         let _ = writeln!(
             io::stdout(),
-            "soak_store_us={} {} {} {}",
+            "soak_store_us={} {} {} {}\nsoak_sync_us={} {} {} {} {} {} {}",
             prepared.as_micros(),
             intended.saturating_sub(prepared).as_micros(),
             recorded.saturating_sub(intended).as_micros(),
             started.elapsed().saturating_sub(recorded).as_micros(),
+            opened.saturating_sub(opening).as_micros(),
+            verified.saturating_sub(opened).as_micros(),
+            _intent.flush.as_micros(),
+            _intent.publish.as_micros(),
+            recorded.saturating_sub(written).as_micros(),
+            _commit.flush.as_micros(),
+            _commit.publish.as_micros(),
         );
         Ok(())
     }
@@ -460,8 +484,7 @@ impl AuditStore {
         Ok(())
     }
 
-    fn verify_active_segment(&self) -> io::Result<u64> {
-        let file = File::open(self.segment_path(self.head.segment_id))?;
+    fn verify_active_segment(&self, file: File) -> io::Result<u64> {
         if file.metadata()?.len() != self.head.byte_offset {
             return Err(invalid_data(
                 "active segment length differs from trusted checkpoint",
@@ -557,7 +580,7 @@ impl AuditStore {
         self.directory.join(format!("segment-{id:020}.jsonl"))
     }
 
-    fn persist_head(&mut self) -> io::Result<()> {
+    fn persist_head(&mut self) -> io::Result<CheckpointTiming> {
         #[cfg(test)]
         if HEAD_PERSIST_FAILURE_AFTER.with(|remaining| match remaining.get() {
             Some(0) => {
@@ -591,10 +614,19 @@ impl AuditStore {
             .truncate(true)
             .open(&temp)?;
         file.write_all(&encoded)?;
+        #[cfg(feature = "soak-timings")]
+        let written = std::time::Instant::now();
         file.sync_all()?;
+        #[cfg(feature = "soak-timings")]
+        let flushed = std::time::Instant::now();
         replace_file(&temp, &self.directory.join("head.json"))?;
         sync_directory(&self.directory)?;
-        Ok(())
+        Ok(CheckpointTiming {
+            #[cfg(feature = "soak-timings")]
+            flush: flushed.saturating_duration_since(written),
+            #[cfg(feature = "soak-timings")]
+            publish: flushed.elapsed(),
+        })
     }
 }
 

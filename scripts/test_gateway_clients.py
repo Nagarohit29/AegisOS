@@ -305,6 +305,31 @@ class SoakTimings(unittest.TestCase):
         self.assertIn("slowest_dispatch_ms=50.000 pipe_including_store_ms=4.000 store_ms=2.000", report)
         self.assertNotIn("private", report)
 
+    def test_storage_details_describe_the_same_slowest_append(self):
+        self.broker += (b"soak_sync_us=0 0 750 250 1600 900 2000\n"
+                        b"soak_sync_us=125 600 500 1000 2100 2300 1500\n")
+        self.assertEqual(self.check_logs(), 0)
+        self.assertEqual(timings.main(["--storage", "2"], io.BytesIO(self.broker)), 0)
+        self.assertEqual(timings.main(["--storage", "3"], io.BytesIO(self.broker)), 1)
+        report = self.output.getvalue()
+        self.assertIn("soak_timing=record_flush samples=2 p50_ms=2.100", report)
+        self.assertIn("slowest_append_us=10000 segment_open_us=125 segment_verify_us=600 "
+                      "intent_flush_us=500 intent_publish_us=1000 record_flush_us=2100 "
+                      "commit_flush_us=2300 commit_publish_us=1500", report)
+        self.assertNotIn("private", report)
+
+    def test_storage_details_reject_partial_invalid_and_impossible_data(self):
+        self.assertEqual(timings.main(["--storage", "2"], io.BytesIO(self.broker)), 1)
+        original = self.broker
+        valid = b"soak_sync_us=0 0 250 750 2000 1000 2000\n"
+        for bad in (b"", valid * 2, b"soak_sync_us=0 private\n", b"soak_sync_us=1 2 3\n",
+                    b"soak_sync_us=1 0 0 0 0 0 0\n", b"soak_sync_us=0 0 501 500 0 0 0\n",
+                    b"soak_sync_us=0 0 0 0 2001 0 0\n", b"soak_sync_us=0 0 0 0 0 1 3000\n"):
+            with self.subTest(bad=bad):
+                self.broker = original + bad + valid
+                self.assertEqual(self.check_logs(), 1)
+        self.assertNotIn("private", self.output.getvalue())
+
     def test_service_report_separates_dispatch_from_waiting(self):
         sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
                   b"gateway_connection_us=1234 30000 1000 28500 200 0\n")

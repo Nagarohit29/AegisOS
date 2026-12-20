@@ -175,8 +175,24 @@ jobs:
         run: cargo build --release --locked --manifest-path target/previous/Cargo.toml --target-dir target/previous-build -p aegis-audit --bin aegis-audit-broker
 
       - name: Verify service restart, rollback and upgrade against one journal
+        id: audit_upgrade
         shell: pwsh
         run: ./scripts/test_audit_upgrade.ps1
+
+      # Keep the original service result. This is a separate process using
+      # disposable journals on the same host, never the service's data.
+      - name: Measure store barriers after the service trial
+        if: ${{ !cancelled() && (steps.audit_upgrade.outcome == 'success' || steps.audit_upgrade.outcome == 'failure') }}
+        shell: pwsh
+        run: |
+          . ./scripts/gateway_test_support.ps1
+          $tempVolume = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath())
+          Write-Host "audit_probe_volume_matches_service=$($tempVolume -eq [IO.Path]::GetPathRoot($env:ProgramData))"
+          $samples = cargo test --release --locked -p aegis-audit --features soak-timings --lib broker_active_segment_append_scaling_benchmark -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Audit storage benchmark failed.' }
+          # Four measured appends plus warmups of 1, 128, 512, and 1023.
+          $samples | Select-AegisTimingRecord | python -I -B scripts/soak_timings.py --storage 1668
+          if ($LASTEXITCODE -ne 0) { throw 'Incomplete audit storage diagnostics.' }
 
   windows-recovery:
     name: Windows storage and broker recovery

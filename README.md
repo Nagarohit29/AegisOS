@@ -212,6 +212,10 @@ Client start lag measures delay from scheduled release to the start of HTTP work
 
 The timing build writes numeric samples to redirected test logs. The runner prints aggregate measurements and removes its temporary logs. A missing or inconsistent sample count fails the timed run. Normal builds omit the Rust timing output.
 
+The optional storage breakdown separates opening and authenticating the active segment, flushing each checkpoint, publishing each replacement (including directory synchronization where applicable), and flushing the journal. These intervals sit inside the four original stages. File creation, serialization, writing, rotation and other work can account for the remainder. The slowest append line uses one observation throughout. Older four-stage logs still work.
+
+After the installed-service trial, CI runs the release storage benchmark with synthetic data in the default temporary directory on the same host. It reports whether the volume matches the service volume and checks all 1,668 appends. This separate process measures the current implementation under a different identity. It cannot attribute a previous timeout to a specific storage operation. A diagnostic success never clears a service failure.
+
 ### Coverage
 
 On pull requests to `main` and pushes to `main`, the [Coverage workflow](.github/workflows/coverage.yml) runs the Windows Rust workspace tests and Python 3.13 unit tests under instrumentation. The job summary lists line coverage by file and language. The `windows-coverage` artifact contains the summary, both LCOV files and Python XML for 14 days.

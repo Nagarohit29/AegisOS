@@ -3,10 +3,15 @@
 import sys
 from collections import Counter
 
+STORAGE_STAGES = ("segment_open", "segment_verify", "intent_flush", "intent_publish",
+                  "record_flush", "commit_flush", "commit_publish")
+
 
 def samples(stream):
     stores, pipes, routes, clients, connections, waits = [], [], [], [], [], []
-    groups = {b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
+    syncs = []
+    groups = {b"soak_sync_us": (syncs, len(STORAGE_STAGES)),
+              b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
               b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
     for line in stream:
         marker, _, values = line.rstrip(b"\r\n").partition(b"=")
@@ -17,7 +22,15 @@ def samples(stream):
         if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
             raise ValueError("invalid timing record")
         rows.append(tuple(map(int, fields)))
-    return stores, pipes, routes, clients, connections, waits
+    # Older timing builds only report the four outer durations. Never
+    # attribute a partial set of new measurements to the wrong append.
+    if syncs:
+        for store, detail in zip(stores, syncs, strict=True):
+            opened, verified, intent, published, record, commit, replaced = detail
+            nested = (opened + verified, intent + published, record, commit + replaced)
+            if any(part > total for part, total in zip(nested, store, strict=True)):
+                raise ValueError("inconsistent storage durations")
+    return stores, pipes, routes, clients, connections, waits, syncs
 
 
 def report(stage, values):
@@ -79,8 +92,21 @@ def connection_summary(clients, connections):
             and all(replies[key] >= count for key, count in expected.items()))
 
 
+def storage_summary(stores, syncs):
+    for column, name in enumerate(("prepare", "intent", "record", "commit")):
+        report(name, (row[column] for row in stores))
+    if not syncs:
+        return
+    for column, name in enumerate(STORAGE_STAGES):
+        report(name, (row[column] for row in syncs))
+    report("append", (sum(row) for row in stores))
+    index = max(range(len(stores)), key=lambda i: sum(stores[i]))
+    print(f"slowest_append_us={sum(stores[index])}", *(
+        f"{name}_us={value}" for name, value in zip(STORAGE_STAGES, syncs[index], strict=True)))
+
+
 def summarize(stream, expected, *, require_connections=False):
-    stores, pipes, routes, clients, connections, waits = samples(stream)
+    stores, pipes, routes, clients, connections, waits, syncs = samples(stream)
     valid = True
     if require_connections or clients or connections:
         valid = connection_summary(clients, connections)
@@ -88,9 +114,9 @@ def summarize(stream, expected, *, require_connections=False):
         valid = valid and len(clients) == expected and all(row[5] == 200 for row in clients)
         valid = valid and sum(row[-1] == 0 and row[4] == 200 for row in connections) == expected
         valid = valid and all(row[-1] in (0, 1) for row in connections)
+    storage_summary(stores, syncs)
     for rows, names in (
         (waits, ("before_queue", "dispatch_queue", "worker_wait")),
-        (stores, ("prepare", "intent", "record", "commit")),
         (pipes, ("connect", "exchange")),
         (routes, ("before_dispatch", "dispatch")),
     ):
@@ -120,8 +146,12 @@ def summarize(stream, expected, *, require_connections=False):
 
 def main(args, stream):
     try:
-        if args == ["--connections"]:
-            _, pipes, routes, clients, connections, waits = samples(stream)
+        if len(args) == 2 and args[0] == "--storage":
+            stores, _, _, _, _, _, syncs = samples(stream)
+            storage_summary(stores, syncs)
+            complete = bool(syncs) and len(stores) == int(args[1])
+        elif args == ["--connections"]:
+            _, pipes, routes, clients, connections, waits, _ = samples(stream)
             # Preserve partial evidence when the child exits on a timeout.
             # Each pipe sample is one append, not an entire HTTP request.
             report("before_queue", (row[0] for row in waits))
