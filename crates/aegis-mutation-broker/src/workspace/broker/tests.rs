@@ -1,0 +1,414 @@
+use super::*;
+use crate::workspace::tests::Fixture;
+use aegis_audit::{AuditStore, managed::Ledger};
+use aegis_core::Capability;
+use aegis_runtime::agent_store::EnrolledAgent;
+
+struct Lab {
+    dir: Fixture,
+    enrolled: EnrolledAgent,
+    session: SessionContext,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = Fixture::new();
+        let mut store = AgentStore::load(dir.0.join("agents")).unwrap();
+        let enrolled = store
+            .create_agent("isolated agent", &[Capability::SystemInfoRead])
+            .unwrap();
+        #[cfg(windows)]
+        let sid = aegis_audit::identity::current_process_sid().unwrap();
+        #[cfg(not(windows))]
+        let sid = String::from("S-1-5-21-100");
+        let session = SessionContext::for_process(enrolled.id.clone(), sid, 7, "pilot").unwrap();
+        Self {
+            dir,
+            enrolled,
+            session,
+        }
+    }
+    fn caller(&self) -> Caller<'_> {
+        Caller {
+            session: &self.session,
+            token: &self.enrolled.token,
+            contract: CONTRACT,
+        }
+    }
+    fn agents(&self) -> PathBuf {
+        self.dir.0.join("agents")
+    }
+    fn connect(&self, create: bool) -> Result<ManagedBroker> {
+        ManagedBroker::connect(&self.dir.0, &self.agents(), create, |dir, id| {
+            let store =
+                AuditStore::open_with_segment_limit(dir, [2; 32], 1).map_err(|_| Error::Storage)?;
+            Ledger::open(store, id)
+                .map(|l| Endpoint::Isolated(Box::new(l)))
+                .map_err(|_| Error::Storage)
+        })
+    }
+    fn grant(&self, b: &mut ManagedBroker, action: Action) -> i64 {
+        b.grant(
+            &self.session,
+            "report",
+            action,
+            (now_unix_ms() + 120_000) as i64,
+        )
+        .unwrap()
+    }
+    fn approve(&self, b: &mut ManagedBroker, edit: Edit<'_>) -> (Proposal, IssuedApproval) {
+        let review = b.review(&self.caller(), edit).unwrap();
+        assert_eq!(review.proposal().agent, self.enrolled.id);
+        b.approve(&self.caller(), review, Duration::from_secs(60))
+            .unwrap()
+    }
+}
+
+fn import() -> Edit<'static> {
+    Edit {
+        document: "report",
+        operation: "first",
+        action: Action::Import,
+        base: 0,
+        bytes: b"reviewed",
+    }
+}
+fn update() -> Edit<'static> {
+    Edit {
+        document: "report",
+        operation: "second",
+        action: Action::Edit,
+        base: 1,
+        bytes: b"edited",
+    }
+}
+
+#[test]
+fn read_enrollment_requires_separate_grant_session_and_v2_agreement() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    assert!(matches!(
+        b.review(&lab.caller(), import()),
+        Err(Error::Denied)
+    ));
+    assert_eq!(lab.grant(&mut b, Action::Import), 1);
+    let service =
+        SessionContext::for_process(lab.enrolled.id.clone(), "S-1-5-18", 0, "test-service")
+            .unwrap();
+    for bad in [
+        Caller {
+            session: &service,
+            ..lab.caller()
+        },
+        Caller {
+            contract: 1,
+            ..lab.caller()
+        },
+        Caller {
+            token: "invalid",
+            ..lab.caller()
+        },
+    ] {
+        assert!(matches!(b.review(&bad, import()), Err(Error::Denied)));
+    }
+    assert!(matches!(
+        b.review(&lab.caller(), update()),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        b.review(
+            &lab.caller(),
+            Edit {
+                document: "other",
+                ..import()
+            }
+        ),
+        Err(Error::Denied)
+    ));
+    let (p, proof) = lab.approve(&mut b, import());
+    let other = SessionContext::for_process(lab.enrolled.id.clone(), &p.user, 8, "other").unwrap();
+    let bad = Caller {
+        session: &other,
+        ..lab.caller()
+    };
+    assert_eq!(
+        b.apply(&bad, &p, b"reviewed", &proof.secret),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", "wrong"),
+        Err(Error::Denied)
+    );
+    let mut changed = p.clone();
+    changed.digest = Sha256::digest(b"different").into();
+    assert_eq!(
+        b.apply(&lab.caller(), &changed, b"different", &proof.secret),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Ok(1)
+    );
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::CheckStatus)
+    );
+    assert_eq!(b.status(&lab.caller(), &p), Ok(1));
+    let issued = approvals(&b.host.root, &p.approval).unwrap();
+    assert!(issued.list()[0].consumed);
+    let record = fs::read_to_string(
+        approval_dir(&b.host.root, &p.approval)
+            .unwrap()
+            .join(format!("{}.json", p.approval)),
+    )
+    .unwrap();
+    assert!(!record.contains(&proof.secret) && !record.contains(&lab.enrolled.token));
+    drop(b);
+    let mut b = lab.connect(false).unwrap();
+    assert_eq!(b.status(&lab.caller(), &p), Ok(1));
+    assert_eq!(lab.grant(&mut b, Action::Edit), 2);
+    let (edit, key) = lab.approve(&mut b, update());
+    assert_eq!(b.apply(&lab.caller(), &edit, b"edited", &key.secret), Ok(2));
+    lab.grant(&mut b, Action::Restore(1));
+    let (restore, key) = lab.approve(
+        &mut b,
+        Edit {
+            operation: "restore",
+            action: Action::Restore(1),
+            base: 2,
+            ..import()
+        },
+    );
+    assert_eq!(
+        b.apply(&lab.caller(), &restore, b"reviewed", &key.secret),
+        Ok(3)
+    );
+}
+
+#[test]
+fn revoking_then_regranting_does_not_reactivate_an_old_approval() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, proof) = lab.approve(&mut b, import());
+    b.revoke_grant(&lab.session, "report").unwrap();
+    assert_eq!(lab.grant(&mut b, Action::Import), 3);
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::Denied)
+    );
+    let (p, proof) = lab.approve(&mut b, import());
+    b.revoke_approval(&p).unwrap();
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::Denied)
+    );
+    let (p, proof) = lab.approve(&mut b, import());
+    AgentStore::load(lab.agents())
+        .unwrap()
+        .revoke_agent(&p.agent)
+        .unwrap();
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::Denied)
+    );
+    assert_eq!(b.status(&lab.caller(), &p), Err(Error::Denied));
+    assert!(
+        receipt(&b.store.begin().unwrap(), "first")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn offline_intent_preserves_the_unused_approval_and_never_returns_status_data() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, proof) = lab.approve(&mut b, import());
+    b.journal.endpoint = Endpoint::Offline;
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::AuditUnavailable)
+    );
+    assert!(!approvals(&b.host.root, &p.approval).unwrap().list()[0].consumed);
+    drop(b);
+    let mut b = lab.connect(false).unwrap();
+    assert_eq!(b.status(&lab.caller(), &p), Err(Error::UnknownOperation));
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Ok(1)
+    );
+    b.journal.endpoint = Endpoint::Offline;
+    assert_eq!(b.status(&lab.caller(), &p), Err(Error::AuditUnavailable));
+}
+
+// Deliberate child interruption is limited to the binary built in the
+// isolated pilot target directory. The default service is never addressed.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the dedicated managed-journal build"]
+fn independent_audit_process_recovers_both_acknowledgement_windows() {
+    let exe = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/managed-pilot/debug/aegis-audit-broker.exe");
+    assert!(exe.is_file(), "build the isolated audit broker first");
+    let lab = Lab::new();
+    let connect = |create| ManagedBroker::with_process(&lab.dir.0, &lab.agents(), create, &exe);
+    let mut b = connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, proof) = lab.approve(&mut b, import());
+    b.journal.stop_after = Some(Step::Intent);
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::Pending)
+    );
+    assert_eq!(b.status(&lab.caller(), &p), Err(Error::Pending));
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Err(Error::CheckStatus)
+    );
+    assert!(approvals(&b.host.root, &p.approval).unwrap().list()[0].consumed);
+    drop(b);
+    let mut b = connect(false).unwrap();
+    b.reconcile().unwrap();
+    assert_eq!(b.status(&lab.caller(), &p), Ok(1));
+    lab.grant(&mut b, Action::Edit);
+    let (second, proof2) = lab.approve(&mut b, update());
+    b.journal.stop_after = Some(Step::Complete);
+    assert_eq!(
+        b.apply(&lab.caller(), &second, b"edited", &proof2.secret),
+        Err(Error::Pending)
+    );
+    assert!(matches!(
+        b.review(
+            &lab.caller(),
+            Edit {
+                operation: "third",
+                base: 2,
+                ..update()
+            }
+        ),
+        Err(Error::Pending)
+    ));
+    drop(b);
+    let mut b = connect(false).unwrap();
+    b.reconcile().unwrap();
+    b.reconcile().unwrap();
+    assert_eq!(b.status(&lab.caller(), &second), Ok(2));
+    let count: i64 = b
+        .store
+        .db
+        .query_row("SELECT count(*) FROM versions WHERE pending=0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 2);
+    let audit = b.host.root.join("audit");
+    drop(b);
+    let key = aegis_audit::protected_key::load_or_create(&audit).unwrap();
+    let verified = AuditStore::open(&audit, key).unwrap();
+    assert_eq!(verified.sequence(), 4);
+    let records = fs::read_to_string(audit.join("segment-00000000000000000001.jsonl")).unwrap();
+    for sensitive in [
+        &lab.enrolled.token,
+        &proof.secret,
+        &proof2.secret,
+        "reviewed",
+        "edited",
+    ] {
+        assert!(!records.contains(sensitive));
+    }
+    drop(verified);
+    // Simulate loss of the trusted checkpoint in this disposable fixture.
+    fs::rename(audit.join("head.json"), audit.join("saved.checkpoint")).unwrap();
+    assert!(matches!(connect(false), Err(Error::AuditUnavailable)));
+    assert!(!audit.join("head.json").exists());
+    println!("managed_pilot=passed versions=2 authenticated_events=4 interrupted_auditors=2");
+}
+
+#[test]
+fn refuses_mismatched_backups_in_either_direction() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, proof) = lab.approve(&mut b, import());
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Ok(1)
+    );
+    let data = b.host.root.join("data");
+    let audit = b.host.root.join("audit");
+    let workspace = b.host.workspace;
+    drop(b);
+    // Copy only closed, test-owned files. Never modify a live database.
+    let old_data = lab.dir.0.join("snapshot");
+    let old_audit = lab.dir.0.join("journal-snapshot");
+    fs::create_dir(&old_data).unwrap();
+    fs::create_dir(&old_audit).unwrap();
+    fs::copy(data.join(DATABASE), old_data.join(DATABASE)).unwrap();
+    for entry in fs::read_dir(&audit).unwrap() {
+        let file = entry.unwrap();
+        assert!(file.file_type().unwrap().is_file());
+        fs::copy(file.path(), old_audit.join(file.file_name())).unwrap();
+    }
+    let mut b = lab.connect(false).unwrap();
+    lab.grant(&mut b, Action::Edit);
+    let (change, proof) = lab.approve(&mut b, update());
+    assert_eq!(
+        b.apply(&lab.caller(), &change, b"edited", &proof.secret),
+        Ok(2)
+    );
+    drop(b);
+
+    let old = Workspace::open(&old_data).unwrap();
+    let current = Workspace::open(&data).unwrap();
+    let open = |path: &Path| {
+        let store = AuditStore::open_with_segment_limit(path, [2; 32], 1).unwrap();
+        Endpoint::Isolated(Box::new(Ledger::open(store, workspace).unwrap()))
+    };
+    let mut old_log = open(&old_audit);
+    let mut current_log = open(&audit);
+    assert_eq!(old_log.validate_history(&old.db, workspace), Ok(()));
+    assert_eq!(current_log.validate_history(&current.db, workspace), Ok(()));
+    assert_eq!(
+        old_log.validate_history(&current.db, workspace),
+        Err(Error::AuditUnavailable)
+    );
+    assert_eq!(
+        current_log.validate_history(&old.db, workspace),
+        Err(Error::AuditUnavailable)
+    );
+
+    // A structurally readable snapshot must also match the reviewed content.
+    drop(old);
+    let path = old_data.join(DATABASE);
+    let mut bytes = fs::read(&path).unwrap();
+    let offset = bytes
+        .windows(8)
+        .position(|bytes| bytes == b"reviewed")
+        .unwrap();
+    bytes[offset] = b'R';
+    fs::write(path, bytes).unwrap();
+    let altered = Workspace::open(&old_data).unwrap();
+    assert_eq!(
+        old_log.validate_history(&altered.db, workspace),
+        Err(Error::Storage)
+    );
+}
+
+#[test]
+fn refuses_unprotected_or_preexisting_roots_without_changing_files() {
+    let lab = Lab::new();
+    let path = lab.dir.0.join("managed-v2");
+    fs::create_dir(&path).unwrap();
+    let sentinel = path.join("keep");
+    fs::write(&sentinel, b"untouched").unwrap();
+    assert!(lab.connect(true).is_err());
+    assert!(lab.connect(false).is_err());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+}

@@ -11,9 +11,10 @@ path = "src/main.rs"
 
 [features]
 # The isolated prototype requires Rust 1.89+. Default service builds omit SQLite.
-managed-workspace = ["dep:rusqlite"]
+managed-workspace = ["dep:rusqlite", "dep:aegis-runtime", "aegis-runtime/managed-approvals", "aegis-audit/managed-journal"]
 
 [dependencies]
+aegis-runtime = { path = "../aegis-runtime", optional = true }
 rusqlite = { version = "=0.44.0", optional = true, default-features = false, features = ["bundled"] }
 aegis-audit = { path = "../aegis-audit" }
 aegis-core = { path = "../aegis-core" }

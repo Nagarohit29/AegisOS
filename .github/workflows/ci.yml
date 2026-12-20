@@ -52,6 +52,12 @@ jobs:
       - name: Exercise managed versions, recovery and conflicts
         run: cargo test --locked -p aegis-mutation-broker --features managed-workspace --lib "workspace::"
 
+      - name: Check managed journal replay
+        run: cargo test --locked -p aegis-audit --features managed-journal --lib "managed::"
+
+      - name: Check managed runtime approvals
+        run: cargo test --locked -p aegis-runtime --features managed-approvals --lib "approval_store::"
+
   windows-static:
     name: windows integration gate
     runs-on: windows-latest
@@ -197,6 +203,10 @@ jobs:
       - name: Verify installed mutation denials, audit outage and restarts
         shell: pwsh
         run: ./scripts/test_mutation_service.ps1
+
+      - name: Restart the independent workspace audit process on disposable data
+        shell: pwsh
+        run: ./scripts/test_managed_workspace.ps1
 
   security-audit:
     name: dependency audit

@@ -7,7 +7,7 @@
 //! the handle-pinned Windows adapter; this crate does not create a second
 //! policy engine or audit journal.
 
-#[cfg(feature = "managed-workspace")]
+#[cfg(all(feature = "managed-workspace", any(windows, test)))]
 pub mod workspace;
 
 #[cfg(windows)]

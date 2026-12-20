@@ -5,12 +5,16 @@
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod access;
+mod broker;
+pub use broker::{Caller, Edit, ManagedBroker, Review};
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +22,7 @@ mod tests;
 pub const CONTRACT: u16 = 2;
 pub const MAX_BYTES: usize = 1024 * 1024;
 const APPLICATION: i32 = 0x41454757; // AEGW
-const SCHEMA: i32 = 1;
+const SCHEMA: i32 = 2;
 const DATABASE: &str = "documents.sqlite3";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,7 +47,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Import,
     Edit,
@@ -51,9 +55,12 @@ pub enum Action {
 }
 
 /// Exact review material. A caller's proposal is never proof of approval.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Proposal {
     pub contract: u16,
+    pub workspace: [u8; 16],
+    pub session: u32,
     pub user: String,
     pub agent: String,
     pub document: String,
@@ -68,6 +75,7 @@ pub struct Proposal {
 impl Proposal {
     fn validate(&self, bytes: &[u8]) -> Result<()> {
         if self.contract != CONTRACT
+            || self.session == 0
             || self.policy <= 0
             || self.base < 0
             || self.base == i64::MAX
@@ -98,8 +106,13 @@ impl Proposal {
         Ok(Sha256::digest(encoded).into())
     }
 
-    fn authorize(&self, authority: &impl Authority, approval_required: bool) -> Result<()> {
-        let grant = authority.current_grant().ok_or(Error::Denied)?;
+    fn authorize(
+        &self,
+        db: &Connection,
+        authority: &impl Authority,
+        approval_required: bool,
+    ) -> Result<()> {
+        let grant = authority.current_grant(db).ok_or(Error::Denied)?;
         if self.contract != CONTRACT
             || grant.negotiated_contract != CONTRACT
             || grant.user != self.user
@@ -133,7 +146,7 @@ fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-pub struct Grant {
+struct Grant {
     pub negotiated_contract: u16,
     pub user: String,
     pub agent: String,
@@ -143,28 +156,31 @@ pub struct Grant {
     pub expires_ms: u128,
 }
 
-pub struct Approval {
+struct Approval {
     pub exact: Proposal,
     pub expires_ms: u128,
 }
 
 /// Implement on the trusted broker side, scoped to the authenticated session.
 /// Re-read the current grant and immutable approval on every call.
-pub trait Authority {
-    fn current_grant(&self) -> Option<Grant>;
+trait Authority {
+    fn current_grant(&self, db: &Connection) -> Option<Grant>;
     fn lookup(&self, approval: &str) -> Option<Approval>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
+enum Phase {
     Intent,
     Completion,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Event<'a> {
+struct Event<'a> {
     pub operation: &'a str,
     pub phase: Phase,
+    pub approval: &'a str,
+    pub agent: &'a str,
+    pub verify_only: bool,
     pub fingerprint: [u8; 32],
     pub generation: i64,
 }
@@ -172,11 +188,11 @@ pub struct Event<'a> {
 /// Confirm durable storage keyed by (operation, phase). A repeated key must
 /// match the original event exactly. Implementations must bound their wait,
 /// fail on any uncertainty and never re-enter the workspace.
-pub trait Journal {
+trait Journal {
     fn confirm(&mut self, event: Event<'_>) -> bool;
 }
 
-pub struct Workspace {
+struct Workspace {
     db: Connection,
 }
 
@@ -324,11 +340,11 @@ impl Workspace {
         journal: &mut impl Journal,
     ) -> Result<i64> {
         proposal.validate(bytes)?;
-        proposal.authorize(auth, false)?;
+        proposal.authorize(&self.db, auth, false)?;
         let hash = proposal.fingerprint()?;
         let next = proposal.base + 1;
         let tx = self.begin()?;
-        proposal.authorize(auth, false)?;
+        proposal.authorize(&tx, auth, false)?;
         if let Some(old) = receipt(&tx, &proposal.operation)? {
             return Err(if old.fingerprint == hash {
                 Error::CheckStatus
@@ -336,18 +352,21 @@ impl Workspace {
                 Error::Conflict
             });
         }
-        proposal.authorize(auth, true)?;
+        proposal.authorize(&tx, auth, true)?;
         preconditions(&tx, proposal, bytes)?;
         if !journal.confirm(Event {
             operation: &proposal.operation,
             phase: Phase::Intent,
+            approval: &proposal.approval,
+            agent: &proposal.agent,
+            verify_only: false,
             fingerprint: hash,
             generation: next,
         }) {
             return Err(Error::AuditUnavailable);
         }
         // A grant may have expired or been revoked while the journal flushed.
-        proposal.authorize(auth, true)?;
+        proposal.authorize(&tx, auth, true)?;
         let changed = if proposal.action == Action::Import {
             tx.execute(
                 "INSERT INTO documents(id,owner,generation,policy) VALUES(?1,?2,1,?3)",
@@ -369,10 +388,11 @@ impl Workspace {
         if changed != 1 {
             return Err(Error::Conflict);
         }
-        tx.execute("INSERT INTO versions(document,generation,operation,approval,fingerprint,content,pending)
-                    VALUES(?1,?2,?3,?4,?5,?6,1)",
-            params![proposal.document, next, proposal.operation, proposal.approval, hash, bytes])?;
-        proposal.authorize(auth, true)?;
+        let review = serde_json::to_vec(proposal).map_err(|_| Error::Invalid)?;
+        tx.execute("INSERT INTO versions(document,generation,operation,approval,fingerprint,content,pending,agent,review)
+                    VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8)",
+            params![proposal.document, next, proposal.operation, proposal.approval, hash, bytes, proposal.agent,review])?;
+        proposal.authorize(&tx, auth, true)?;
         // The commit result may be ambiguous. Never repeat it on that basis.
         tx.commit().map_err(|_| Error::CheckStatus)?;
         self.status(proposal, auth, journal)
@@ -390,9 +410,9 @@ impl Workspace {
         auth: &impl Authority,
         journal: &mut impl Journal,
     ) -> Result<i64> {
-        proposal.authorize(auth, false)?;
+        proposal.authorize(&self.db, auth, false)?;
         let tx = self.begin()?;
-        proposal.authorize(auth, false)?;
+        proposal.authorize(&tx, auth, false)?;
         let old = receipt(&tx, &proposal.operation)?.ok_or(Error::UnknownOperation)?;
         if old.fingerprint != proposal.fingerprint()? {
             return Err(Error::Conflict);
@@ -400,7 +420,7 @@ impl Workspace {
         let generation = old.generation;
         confirm(&tx, journal, &proposal.operation, old)?;
         tx.commit().map_err(|_| Error::CheckStatus)?;
-        proposal.authorize(auth, false)?;
+        proposal.authorize(&self.db, auth, false)?;
         Ok(generation)
     }
 
@@ -491,6 +511,8 @@ fn preconditions(tx: &Transaction<'_>, p: &Proposal, bytes: &[u8]) -> Result<()>
 }
 
 struct Receipt {
+    agent: String,
+    approval: String,
     generation: i64,
     fingerprint: [u8; 32],
     pending: bool,
@@ -499,13 +521,15 @@ struct Receipt {
 fn receipt(tx: &Transaction<'_>, operation: &str) -> Result<Option<Receipt>> {
     Ok(tx
         .query_row(
-            "SELECT generation,fingerprint,pending FROM versions WHERE operation=?1",
+            "SELECT generation,fingerprint,pending,agent,approval FROM versions WHERE operation=?1",
             [operation],
             |r| {
                 Ok(Receipt {
                     generation: r.get(0)?,
                     fingerprint: r.get(1)?,
                     pending: r.get(2)?,
+                    agent: r.get(3)?,
+                    approval: r.get(4)?,
                 })
             },
         )
@@ -521,6 +545,9 @@ fn confirm(
     if !journal.confirm(Event {
         operation,
         phase: Phase::Completion,
+        approval: &old.approval,
+        agent: &old.agent,
+        verify_only: !old.pending,
         fingerprint: old.fingerprint,
         generation: old.generation,
     }) {

@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "aegis-workspace-{}-{}-{}",
@@ -40,6 +40,8 @@ impl Drop for Fixture {
 fn proposal(id: &str, base: i64, bytes: &[u8]) -> Proposal {
     Proposal {
         contract: CONTRACT,
+        workspace: [1; 16],
+        session: 1,
         user: "user".into(),
         agent: "agent".into(),
         document: "doc".into(),
@@ -73,7 +75,7 @@ impl Auth {
 }
 
 impl Authority for Auth {
-    fn current_grant(&self) -> Option<Grant> {
+    fn current_grant(&self, _db: &Connection) -> Option<Grant> {
         let p = &self.reviewed;
         (!self.revoked.get()).then(|| Grant {
             negotiated_contract: p.contract,
