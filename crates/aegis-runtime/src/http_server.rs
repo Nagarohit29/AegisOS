@@ -32,6 +32,9 @@ const MAX_CONNECTIONS: usize = 16;
 // keep the full startup readiness check.
 const AUDIT_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+// Leave half a second of the three-second smoke client's budget for an
+// overload response. This limits queueing only, never an in-flight append.
+const MAX_DISPATCH_WAIT: Duration = Duration::from_millis(2_500);
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUESTS_PER_WINDOW: u16 = 60;
 const MAX_GLOBAL_REQUESTS_PER_WINDOW: u16 = 600;
@@ -383,11 +386,28 @@ where
     // Wait asynchronously so a slow journal cannot stall socket I/O. Await
     // the slot before spawning so there is at most one blocking job, even if
     // a connection times out while that job is completing its audit pair.
-    #[cfg(feature = "soak-timings")]
     let queued = Instant::now();
-    let slot = Arc::clone(&gateway_session.dispatch).lock_owned().await;
-    #[cfg(feature = "soak-timings")]
+    let queue_deadline = (queued + MAX_DISPATCH_WAIT).min(deadline);
+    let lock = Arc::clone(&gateway_session.dispatch).lock_owned();
+    let slot = timeout_at(queue_deadline.into(), lock).await;
     let admitted = Instant::now();
+    // A ready lock can win the same poll as the timer. Check the clock
+    // before moving the guard to a worker. A refused read cannot run later.
+    if admitted >= deadline {
+        return response(
+            StatusCode::REQUEST_TIMEOUT,
+            AgentResponse::failure(unknown_id, "request_timeout"),
+        );
+    }
+    let slot = match slot {
+        Ok(guard) if admitted < queue_deadline => guard,
+        _ => {
+            return response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                AgentResponse::failure(unknown_id, "dispatch_busy"),
+            );
+        }
+    };
     let directory = store_directory.to_owned();
     let token = zeroize::Zeroizing::new(token.to_owned());
     let gateway = gateway_session.clone();

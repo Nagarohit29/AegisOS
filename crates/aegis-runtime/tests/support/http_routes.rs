@@ -82,7 +82,7 @@ impl Gateway {
     }
 
     fn send(&self, request: HttpRequest, expected: StatusCode) -> AgentResponse {
-        let runtime = Builder::new_current_thread().build().unwrap();
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
         let response = runtime.block_on(route_request(
             request,
             PORT,
@@ -318,9 +318,40 @@ fn blocked_audit_allows_socket_io_without_interleaving_dispatches() {
 }
 
 #[test]
+fn overloaded_queue_replies_before_client_timeout_and_never_runs_the_refused_read() {
+    with_listener(|gateway, addr| {
+        // Hold the same slot used by a slow durable append. The original
+        // three-second client timeout still applies to every socket read.
+        let hold = gateway.session.dispatch.try_lock().unwrap();
+        let mut stream = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut stream);
+        stream.write_all(INFO.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503 "));
+        let body = reply.split_once("\r\n\r\n").unwrap().1;
+        let refused: AgentResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(refused.error.unwrap().code, "dispatch_busy");
+        assert!(refused.data.is_none());
+        assert!(!body.contains(&gateway.agent.token));
+        assert!(gateway.audit.events.lock().unwrap().is_empty());
+
+        // Once capacity returns, only the new request may be dispatched.
+        drop(hold);
+        let mut next = begin_read(addr, &gateway.agent.token);
+        wait_for_continue(&mut next);
+        let accepted = finish_read(next, "read-2");
+        assert_eq!(accepted.request_id, "read-2");
+        let events = gateway.audit.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.request_id == "read-2"));
+    });
+}
+
+#[test]
 fn fully_buffered_request_is_reauthenticated_after_waiting_for_dispatch() {
     let gateway = Gateway::new();
-    let runtime = Builder::new_current_thread().build().unwrap();
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
     let hold = gateway.session.dispatch.try_lock().unwrap();
     let mut queued = std::pin::pin!(route_request(
         gateway.request(INFO),
@@ -452,9 +483,27 @@ fn rate_budget_is_shared_across_connections_and_charged_once() {
 }
 
 #[test]
+fn shorter_connection_deadline_still_wins_while_queued() {
+    let gateway = Gateway::new();
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let _hold = gateway.session.dispatch.try_lock().unwrap();
+    let reply = runtime.block_on(route_request(
+        gateway.request(INFO),
+        PORT,
+        &gateway.directory,
+        gateway.audit.clone(),
+        &gateway.session,
+        &gateway.limits,
+        Instant::now() + Duration::from_millis(50),
+    ));
+    assert_eq!(reply.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(gateway.audit.events.lock().unwrap().is_empty());
+}
+
+#[test]
 fn expired_requests_do_not_begin_dispatch() {
     let gateway = Gateway::new();
-    let runtime = Builder::new_current_thread().build().unwrap();
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
     let reply = runtime.block_on(route_request(
         gateway.request(INFO),
         PORT,
