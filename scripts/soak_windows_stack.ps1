@@ -92,7 +92,7 @@ try {
     $timingExit = 0
     if ($MeasureLatency) {
         Get-Content -LiteralPath $brokerLog, $gatewayLog, $soakLog |
-            Where-Object { $_ -cmatch '^(soak_(store|pipe|route)|gateway_(client|connection))_us=' } |
+            Select-AegisTimingRecord |
             & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") --with-connections $expectedRequests
         $timingExit = $LASTEXITCODE
     }

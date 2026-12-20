@@ -109,6 +109,23 @@ function Invoke-AegisTestClient {
     }
 }
 
+# Share one allowlist across the installed-service and isolated runs. Only
+# numeric records enter the timing parser. Do not forward log text.
+function Select-AegisTimingRecord {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline=$true)][AllowEmptyString()][string]$Line)
+    process {
+        if ($Line -cmatch '^(soak_(store|pipe|route|wait)|gateway_(client|connection))_us=') {
+            if ($Line -cnotmatch '^[a-z_]+=[0-9]{1,12}( [0-9]{1,12}){1,6}$') {
+                # Let the parser mark diagnostics incomplete without raising
+                # from a finally block and replacing a prior service error.
+                'soak_wait_us='
+            }
+            else { $Line }
+        }
+    }
+}
+
 function Invoke-AegisTestSmoke {
     param([System.Diagnostics.Process]$Gateway, [int]$Port, [string]$Python,
         [string]$SmokeScript, [string]$TimingLog)
@@ -135,7 +152,7 @@ function Invoke-AegisTestSmoke {
         if ($measure) {
             # Diagnose a partial failure without masking the original assertion.
             Get-Content -LiteralPath $TimingLog |
-                Where-Object { $_ -cmatch '^(gateway_connection|soak_route)_us=' } |
+                Select-AegisTimingRecord |
                 ForEach-Object { $timings.Add($_) }
             $timings | & $Python -I -B (Join-Path $PSScriptRoot 'soak_timings.py') --connections
             $timingExit = $LASTEXITCODE
