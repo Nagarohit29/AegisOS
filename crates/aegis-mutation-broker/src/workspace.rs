@@ -14,7 +14,7 @@ use std::time::Duration;
 
 mod access;
 mod broker;
-pub use broker::{Caller, Edit, ManagedBroker, Review};
+pub use broker::{Caller, Checkpoint, Edit, ManagedBroker, Review};
 
 #[cfg(test)]
 mod tests;

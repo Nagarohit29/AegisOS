@@ -34,8 +34,19 @@ mod pilot {
         let agents = root.join("agents");
         let create = mode == "new";
         let mut registry = AgentStore::load(&agents)?;
-        let mut broker =
-            ManagedBroker::start_isolated(root, &agents, create, pair.clone()).map_err(failure)?;
+        let restore = root.join("recovered");
+        let active = if mode == "restore" {
+            let checkpoint = std::env::current_exe()?.with_file_name("checkpoint.json");
+            let trusted = serde_json::from_slice(&fs::read(checkpoint)?).map_err(failure)?;
+            fs::create_dir(&restore)?;
+            ManagedBroker::restore_isolated(root, &restore, &trusted, pair.clone())
+                .map_err(failure)?;
+            &restore
+        } else {
+            root
+        };
+        let mut broker = ManagedBroker::start_isolated(active, &agents, create, pair.clone())
+            .map_err(failure)?;
         if create {
             // A synthetic user session and a disposable agent. No token leaves this process.
             let enrolled = registry
@@ -77,6 +88,13 @@ mod pilot {
             check(broker.status(&caller, &p).map_err(failure)? == 1)?;
         }
         broker.reconcile().map_err(failure)?;
+        if mode == "open" {
+            let checkpoint = broker.backup(root).map_err(failure)?;
+            fs::write(
+                root.join("checkpoint.json"),
+                serde_json::to_vec(&checkpoint).map_err(failure)?,
+            )?;
+        }
         let anchor = isolated::Client::connect(pair)?.anchor()?;
         check(anchor.completed == 1 && anchor.sequence == 2)
     }
@@ -111,7 +129,7 @@ mod pilot {
         };
         let mode = fs::read_to_string(bin.join("mode.txt"))?;
         let mode = mode.trim().to_owned();
-        check(matches!(mode.as_str(), "new" | "open"))?;
+        check(matches!(mode.as_str(), "new" | "open" | "restore"))?;
         let parent = std::path::PathBuf::from(
             std::env::var_os("ProgramData")
                 .ok_or_else(|| io::Error::other("missing ProgramData"))?,

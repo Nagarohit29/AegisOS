@@ -1,6 +1,8 @@
 //! Trusted in-process coordinator. No command-line, HTTP or named-pipe
 //! handler can issue grants, approve a review, or supply a storage path.
 use super::*;
+mod recovery;
+pub use recovery::Checkpoint;
 
 #[cfg(test)]
 mod tests;

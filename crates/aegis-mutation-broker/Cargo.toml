@@ -19,7 +19,7 @@ managed-workspace = ["dep:rusqlite", "dep:aegis-runtime", "aegis-runtime/managed
 
 [dependencies]
 aegis-runtime = { path = "../aegis-runtime", optional = true }
-rusqlite = { version = "=0.44.0", optional = true, default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.44.0", optional = true, default-features = false, features = ["bundled", "backup"] }
 aegis-audit = { path = "../aegis-audit" }
 aegis-core = { path = "../aegis-core" }
 serde.workspace = true

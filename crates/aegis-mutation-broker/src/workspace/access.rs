@@ -27,7 +27,7 @@ pub(super) fn provision(root: &Path, create: bool) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn protect(root: &Path, create: bool) -> std::io::Result<File> {
+pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if create {
         fs::DirBuilder::new().mode(0o700).create(root)?;
@@ -39,7 +39,7 @@ fn protect(root: &Path, create: bool) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
-fn protect(root: &Path, create: bool) -> std::io::Result<File> {
+pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     use std::io;
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
     use std::ptr::null_mut;

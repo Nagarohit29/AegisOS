@@ -412,3 +412,97 @@ fn refuses_unprotected_or_preexisting_roots_without_changing_files() {
     assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
     assert_eq!(fs::read_dir(path).unwrap().count(), 1);
 }
+
+#[test]
+fn backup_restores_a_verified_copy_without_grants_or_approval_secrets() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, proof) = lab.approve(&mut b, import());
+    assert_eq!(
+        b.apply(&lab.caller(), &p, b"reviewed", &proof.secret),
+        Ok(1)
+    );
+    lab.grant(&mut b, Action::Edit);
+    let (_, unused) = lab.approve(&mut b, update());
+    let target = Fixture::new();
+    let snapshot = Fixture::new();
+    let checkpoint = b.backup(&snapshot.0).unwrap();
+    let serialized = serde_json::to_vec(&checkpoint).unwrap();
+    let trusted: Checkpoint = serde_json::from_slice(&serialized).unwrap();
+    assert_eq!(trusted, checkpoint);
+    assert_eq!(b.backup(&snapshot.0), Err(Error::Storage));
+    let path = snapshot.0.join("managed-backup").join(DATABASE);
+    let copy = fs::read(&path).unwrap();
+    for secret in [&proof.secret, &unused.secret, &lab.enrolled.token] {
+        assert!(!copy.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+    let peer = &mut b.journal.endpoint;
+    recovery::restore_into(&snapshot.0, &target.0, &trusted, peer).unwrap();
+    assert_eq!(
+        recovery::restore_into(&snapshot.0, &target.0, &trusted, peer),
+        Err(Error::Storage)
+    );
+    let root = target.0.join("managed-v2");
+    assert!(
+        fs::read_dir(root.join("approvals"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let store = Workspace::open(&root.join("data")).unwrap();
+    let (data,rev,expires):(Vec<u8>,i64,i64)=store.db.query_row(
+        "SELECT v.content,g.revision,g.expires_ms FROM versions v JOIN grants g ON g.document=v.document",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(data, b"reviewed");
+    assert_eq!((rev, expires), (3, 0));
+    assert!(matches!(
+        b.host
+            .grant(&store.db, &lab.caller(), "report", &Action::Edit),
+        Err(Error::Denied)
+    ));
+    assert!(
+        b.host
+            .grant(&b.store.db, &lab.caller(), "report", &Action::Edit)
+            .is_ok()
+    );
+}
+
+#[test]
+fn restore_rejects_modified_or_stale_archives_before_installation() {
+    let lab = Lab::new();
+    let mut b = lab.connect(true).unwrap();
+    lab.grant(&mut b, Action::Import);
+    let (p, key) = lab.approve(&mut b, import());
+    b.apply(&lab.caller(), &p, b"reviewed", &key.secret)
+        .unwrap();
+    let backup = Fixture::new();
+    let tip = b.backup(&backup.0).unwrap();
+    let path = backup.0.join("managed-backup").join(DATABASE);
+    let original = fs::read(&path).unwrap();
+    let mut bytes = original.clone();
+    let offset = bytes.windows(8).position(|w| w == b"reviewed").unwrap();
+    bytes[offset] = b'R';
+    fs::write(&path, &bytes).unwrap();
+    let target = Fixture::new();
+    assert_eq!(
+        recovery::restore_into(&backup.0, &target.0, &tip, &mut b.journal.endpoint),
+        Err(Error::Storage)
+    );
+    assert!(!target.0.join("managed-v2/data").join(DATABASE).exists());
+    fs::write(path, original).unwrap();
+    lab.grant(&mut b, Action::Edit);
+    let (p, key) = lab.approve(&mut b, update());
+    b.apply(&lab.caller(), &p, b"edited", &key.secret).unwrap();
+    let target = Fixture::new();
+    assert_eq!(
+        recovery::restore_into(&backup.0, &target.0, &tip, &mut b.journal.endpoint),
+        Err(Error::AuditUnavailable)
+    );
+    assert!(!target.0.join("managed-v2").exists());
+    assert_eq!(b.status(&lab.caller(), &p), Ok(2));
+    let offline = Fixture::new();
+    b.journal.endpoint = Endpoint::Offline;
+    assert_eq!(b.backup(&offline.0), Err(Error::AuditUnavailable));
+    assert!(!offline.0.join("managed-backup").exists());
+}

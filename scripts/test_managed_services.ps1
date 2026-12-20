@@ -82,14 +82,25 @@ try {
     if ($LASTEXITCODE) { throw 'Executable protection failed.' }
     if ((Get-FileHash -LiteralPath $exe).Hash -cne (Get-FileHash -LiteralPath $built).Hash) { throw 'Executable mismatch.' }
     [IO.File]::WriteAllText((Join-Path $program 'identities.txt'),"$($sids.coordinator) $($sids.audit)")
-    foreach ($mode in @('new','open')) {
+    foreach ($mode in @('new','open','restore')) {
+        if ($mode -eq 'restore') {
+            # Pin a small, read-only control record away from both service
+            # stores while both roles are stopped. Never copy private keys.
+            $checkpoint = Join-Path $data 'coordinator\checkpoint.json'
+            $meta = Get-Item -LiteralPath $checkpoint
+            if ($meta.Length -gt 4096 -or ($meta.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Invalid test checkpoint.'
+            }
+            $pin = Join-Path $program 'checkpoint.json'
+            [IO.File]::WriteAllBytes($pin, [IO.File]::ReadAllBytes($checkpoint))
+        }
         [IO.File]::WriteAllText((Join-Path $program 'mode.txt'),$mode)
         Start-PilotRole 'audit' $mode
         Start-PilotRole 'coordinator' $mode
         Stop-PilotRole 'coordinator'
         Stop-PilotRole 'audit'
     }
-    Write-Host 'managed_isolation=passed accounts=2 peer_access=denied binary_write=denied restart=verified'
+    Write-Host 'managed_isolation=passed accounts=2 peer_access=denied binary_write=denied restart=verified restore=verified'
 }
 finally {
     foreach ($role in @('coordinator','audit')) {
