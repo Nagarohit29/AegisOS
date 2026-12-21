@@ -10,6 +10,22 @@ import time
 from gateway_test_support import request, test_agents
 
 
+class GatewayRefusal(RuntimeError):
+    """Carry only a recognized status and error pair into the soak report."""
+
+    def __init__(self, status, payload):
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        allowed = (
+            (429, "rate_limited"),
+            (503, "dispatch_busy"),
+            (503, "audit_unavailable"),
+            (503, "audit_completion_unavailable"),
+        )
+        self.category = code if (status, code) in allowed else "RuntimeError"
+        super().__init__(self.category)
+
+
 def send_request(token: str, request_id: str, gate=None) -> tuple[float, float]:
     body = json.dumps({
         "api_version": 1,
@@ -26,7 +42,7 @@ def send_request(token: str, request_id: str, gate=None) -> tuple[float, float]:
     status, payload = request(body, headers, timeout=10)
     finished = time.monotonic()
     if status != 200 or payload.get("status") != "ok" or payload.get("request_id") != request_id:
-        raise RuntimeError(f"unexpected gateway response: {status}")
+        raise GatewayRefusal(status, payload)
     return started, finished
 
 
@@ -131,6 +147,8 @@ def run_minute(executor, tokens, requests_per_agent, minute, batch_start, burst_
             start, end = future.result()
             intervals.append((start, end))
             start_lags.append(max(0, start - targets[future]) * 1000)
+        except GatewayRefusal as error:
+            failures.append(error.category)
         except Exception as error:  # surfaced with a bounded sample below
             failures.append(type(error).__name__)
     return intervals, start_lags, failures

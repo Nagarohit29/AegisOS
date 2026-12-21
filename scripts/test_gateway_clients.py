@@ -257,6 +257,28 @@ class SoakClient(unittest.TestCase):
             with patch.object(soak, "request", return_value=(200, payload)), self.assertRaises(RuntimeError):
                 soak.send_request("dummy", "test")
 
+    def test_refusals_fail_the_soak_with_only_a_known_category(self):
+        for status, code, category in (
+            (503, "dispatch_busy", "dispatch_busy"),
+            (503, "audit_unavailable", "audit_unavailable"),
+            (503, "audit_completion_unavailable", "audit_completion_unavailable"),
+            (429, "rate_limited", "rate_limited"),
+            (503, "private-detail", "RuntimeError"),
+            (200, "dispatch_busy", "RuntimeError"),
+            (503, ["private-detail"], "RuntimeError"),
+        ):
+            payload = {"error": {"code": code, "message": "private-detail"}}
+            with self.subTest(code=code, status=status), \
+                    patch.object(soak, "request", return_value=(status, payload)), \
+                    contextlib.redirect_stdout(io.StringIO()) as captured:
+                with self.assertRaises(SystemExit) as failure:
+                    soak.main()
+                self.assertEqual(failure.exception.code, 1)
+                summary = captured.getvalue()
+                self.assertIn("requests_completed=0\nrequests_failed=40", summary)
+                self.assertEqual(summary.count(f"failure={category}\n"), 10)
+                self.assertNotIn("private-detail", summary)
+
     def test_worker_errors_fail_run_without_disclosing_details(self):
         with patch.object(soak, "request", side_effect=TimeoutError("private detail")):
             with self.assertRaises(SystemExit) as failure:

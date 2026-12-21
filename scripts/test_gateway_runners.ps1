@@ -103,6 +103,9 @@ foreach ($stage in @('client startup', 'agent setup', 'requests')) {
 }
 
 $diagnostics = @(
+    @("requests_completed=3277`nrequests_failed=23`nfailure=dispatch_busy", '3277', '23', 'dispatch_busy'),
+    @("requests_completed=0`nrequests_failed=1`nfailure=audit_completion_unavailable", '0', '1', 'audit_completion_unavailable'),
+    @("requests_completed=0`nrequests_failed=1`nfailure=dispatch_busy private-log-text", '0', '1', 'unknown'),
     @("requests_completed=1349`r`nrequests_failed=1`r`nfailure=TimeoutError`r`n", '1349', '1', 'TimeoutError'),
     @("requests_completed=123456789`nrequests_failed=1`nfailure=RuntimeError private-log-text", 'unknown', '1', 'unknown'),
     @(($valid + "requests_completed=12`nfailure=private-log-text"), 'unknown', '0', 'unknown')

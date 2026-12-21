@@ -183,7 +183,7 @@ function Assert-AegisSoakResult {
         $done = Get-AegisSoakCount $completed
         $errors = Get-AegisSoakCount $failed
         $category = 'unknown'
-        if ($Summary -cmatch '(?m)^failure=(TimeoutError|ConnectionResetError|ConnectionRefusedError|RemoteDisconnected|RuntimeError|JSONDecodeError|OSError)\r?$') {
+        if ($Summary -cmatch '(?m)^failure=(TimeoutError|ConnectionResetError|ConnectionRefusedError|RemoteDisconnected|RuntimeError|JSONDecodeError|OSError|rate_limited|dispatch_busy|audit_unavailable|audit_completion_unavailable)\r?$') {
             $category = $Matches[1]
         }
         throw "Soak failed to confirm all $ExpectedRequests requests without errors. Completed=$done, failed=$errors, category=$category. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
