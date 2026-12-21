@@ -85,18 +85,30 @@ try {
     $brokerProcess.Refresh()
     Stop-Process -InputObject $gatewayProcess -Force
     Stop-Process -InputObject $brokerProcess -Force
-    Start-Sleep -Milliseconds 300
+    if (-not $gatewayProcess.WaitForExit(5000) -or -not $brokerProcess.WaitForExit(5000)) {
+        throw "Console writers did not stop for archive verification."
+    }
 
     # Report numeric timings even if the client timed out. Preserve the
     # original client and archive checks as the authority on success.
     $timingExit = 0
     if ($MeasureLatency) {
-        Get-Content -LiteralPath $brokerLog, $gatewayLog, $soakLog |
-            Select-AegisTimingRecord |
-            & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") --with-connections $expectedRequests
-        $timingExit = $LASTEXITCODE
+        try {
+            Get-Content -LiteralPath $brokerLog, $gatewayLog, $soakLog |
+                Select-AegisTimingRecord |
+                & $python -I -B (Join-Path $PSScriptRoot "soak_timings.py") --with-connections $expectedRequests
+            $timingExit = $LASTEXITCODE
+        }
+        catch {
+            $timingExit = 1
+            Write-Warning 'Soak timing collection failed.'
+        }
     }
-    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests
+    Assert-AegisSoakResult $soakProcess.ExitCode (Get-Item -LiteralPath $soakErrorLog).Length $soakSummary $expectedRequests -InspectFailure {
+        # Never fall back to --verify here. Opening for recovery can change the evidence.
+        & $brokerExe --verify-read-only --data-dir $auditDir 2>$null
+        if ($LASTEXITCODE -ne 0) { throw 'Archive inspection failed.' }
+    }
     Write-Host "soak_summary_validated=true expected_requests=$expectedRequests"
 
     $verification = & $brokerExe --verify --data-dir $auditDir 2>&1

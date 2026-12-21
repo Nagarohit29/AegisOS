@@ -277,7 +277,19 @@ class SoakClient(unittest.TestCase):
                 summary = captured.getvalue()
                 self.assertIn("requests_completed=0\nrequests_failed=40", summary)
                 self.assertEqual(summary.count(f"failure={category}\n"), 10)
+                self.assertIn(f"dispatch_busy_count={40 if category == 'dispatch_busy' else 0}\n", summary)
                 self.assertNotIn("private-detail", summary)
+
+    def test_dispatch_busy_count_includes_failures_beyond_the_sample(self):
+        failures = ["TimeoutError"] * 10 + ["dispatch_busy"] * 3
+        with self.assertRaises(SystemExit) as failure:
+            soak.report_summary(SimpleNamespace(requests_per_agent_per_minute=45),
+                                10, [25.0], failures, 60.0)
+        self.assertEqual(failure.exception.code, 1)
+        summary = self.output.getvalue()
+        self.assertIn("requests_failed=13\n", summary)
+        self.assertIn("dispatch_busy_count=3\n", summary)
+        self.assertNotIn("failure=dispatch_busy", summary)
 
     def test_worker_errors_fail_run_without_disclosing_details(self):
         with patch.object(soak, "request", side_effect=TimeoutError("private detail")):
@@ -287,6 +299,7 @@ class SoakClient(unittest.TestCase):
         summary = self.output.getvalue()
         self.assertIn("requests_completed=0\nrequests_failed=40", summary)
         self.assertEqual(summary.count("failure=TimeoutError"), 10)
+        self.assertIn("dispatch_busy_count=0\n", summary)
         self.assertNotIn("private detail", summary)
         self.assertNotIn("fixture-", summary)
 

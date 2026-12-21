@@ -169,8 +169,36 @@ function Get-AegisSoakCount {
     return 'unknown'
 }
 
+function Get-AegisFailedSoakArchive {
+    param([scriptblock]$Inspect, [string]$Completed)
+    $unavailable = 'soak_archive_read_only=unavailable'
+    try {
+        $report = @(& $Inspect)
+        if ($report.Count -ne 2 -or $report[0] -cne 'audit_archive_verified=true' -or
+            $report[1] -cnotmatch '\Acommitted_sequence=(0|[1-9][0-9]{0,19})\z') {
+            return $unavailable
+        }
+        [uint64]$records = 0
+        if (-not [uint64]::TryParse($Matches[1], [ref]$records)) { return $unavailable }
+        # Counts alone cannot identify missing or unacknowledged requests.
+        $relation = 'unknown'
+        if ($Completed -cmatch '\A(0|[1-9][0-9]{0,4})\z') {
+            $expected = 2 * [int]$Completed
+            if ($records -lt $expected) { $relation = 'fewer' }
+            elseif ($records -gt $expected) { $relation = 'more' }
+            else { $relation = 'equal' }
+        }
+        return "soak_archive_read_only=verified committed_sequence=$records two_per_success=$relation"
+    }
+    catch {
+        # Never expose raw logs or let an inspection error mask the client failure.
+        return $unavailable
+    }
+}
+
 function Assert-AegisSoakResult {
-    param([int]$ExitCode, [long]$ErrorBytes, [string]$Summary, [int]$ExpectedRequests)
+    param([int]$ExitCode, [long]$ErrorBytes, [string]$Summary, [int]$ExpectedRequests,
+        [scriptblock]$InspectFailure)
     $completed = [regex]::Matches($Summary, '(?m)^requests_completed=([0-9]+)\r?$')
     $failed = [regex]::Matches($Summary, '(?m)^requests_failed=([0-9]+)\r?$')
     if ($ExitCode -ne 0 -or $ErrorBytes -ne 0 -or $ExpectedRequests -le 0 -or
@@ -185,6 +213,18 @@ function Assert-AegisSoakResult {
         $category = 'unknown'
         if ($Summary -cmatch '(?m)^failure=(TimeoutError|ConnectionResetError|ConnectionRefusedError|RemoteDisconnected|RuntimeError|JSONDecodeError|OSError|rate_limited|dispatch_busy|audit_unavailable|audit_completion_unavailable)\r?$') {
             $category = $Matches[1]
+        }
+        if ($InspectFailure) {
+            Write-Host (Get-AegisFailedSoakArchive $InspectFailure $done)
+            if ($Summary -cmatch '(?m)^dispatch_busy_count=') {
+                $counts = [regex]::Matches($Summary, '(?m)^dispatch_busy_count=([^\r\n]*)')
+                $busy = 'unknown'
+                if ($counts.Count -eq 1 -and $counts[0].Groups[1].Value -cmatch '\A(0|[1-9][0-9]{0,4})\z' -and
+                    $errors -ne 'unknown' -and [int]$counts[0].Groups[1].Value -le [int]$errors) {
+                    $busy = $counts[0].Groups[1].Value
+                }
+                Write-Host "soak_dispatch_busy_count=$busy"
+            }
         }
         throw "Soak failed to confirm all $ExpectedRequests requests without errors. Completed=$done, failed=$errors, category=$category. Stage=$stage, exit=$ExitCode, stderr bytes=$ErrorBytes."
     }

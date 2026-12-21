@@ -128,6 +128,58 @@ foreach ($case in $diagnostics) {
 }
 
 $verified = 'audit_archive_verified=true'
+# A failed console soak must remain failed even when its journal verifies.
+# Only an exact response from the read-only command may supply a count.
+$partial = "soak_stage=requests`nrequests_completed=9`nrequests_failed=1`nfailure=dispatch_busy"
+$unavailable = 'soak_archive_read_only=unavailable'
+$inspections = @(
+    @({ $verified; 'committed_sequence=18' }, 'soak_archive_read_only=verified committed_sequence=18 two_per_success=equal'),
+    @({ $verified; 'committed_sequence=17' }, 'soak_archive_read_only=verified committed_sequence=17 two_per_success=fewer'),
+    @({ $verified; 'committed_sequence=20' }, 'soak_archive_read_only=verified committed_sequence=20 two_per_success=more'),
+    @({ $verified; 'committed_sequence=018' }, $unavailable),
+    @({ $verified; 'committed_sequence=18'; 'committed_sequence=18' }, $unavailable),
+    @({ $verified; 'committed_sequence=18'; 'private-log-text' }, $unavailable),
+    @({ $verified; 'committed_sequence=18446744073709551616' }, $unavailable),
+    @({ 'audit_archive_verified=false'; 'committed_sequence=18' }, $unavailable),
+    @({ $verified; 'committed_sequence=18'; throw 'private-log-text' }, $unavailable),
+    @({ }, $unavailable)
+)
+foreach ($case in $inspections) {
+    $lines = [Collections.Generic.List[string]]::new()
+    try {
+        Assert-AegisSoakResult 1 0 $partial 10 -InspectFailure $case[0] 6>&1 |
+            ForEach-Object { $lines.Add([string]$_) }
+    }
+    catch {
+        if ($_.Exception.Message -cne 'Soak failed to confirm all 10 requests without errors. Completed=9, failed=1, category=dispatch_busy. Stage=requests, exit=1, stderr bytes=0.') { throw }
+        if ($lines.Count -ne 1 -or $lines[0] -cne $case[1]) { throw 'Incorrect failed-soak archive diagnostic.' }
+        continue
+    }
+    throw 'Read-only evidence masked the failed client.'
+}
+$probe = [Collections.Generic.List[int]]::new()
+Assert-AegisSoakResult 0 0 $valid 1350 -InspectFailure { $probe.Add(1) }
+if ($probe.Count) { throw 'Unexpected failure inspection on success.' }
+foreach ($case in @(
+    @("dispatch_busy_count=1", '1'),
+    @("dispatch_busy_count=0", '0'),
+    @("dispatch_busy_count=2", 'unknown'),
+    @("dispatch_busy_count=1`ndispatch_busy_count=1", 'unknown'),
+    @("dispatch_busy_count=private-log-text", 'unknown')
+)) {
+    $lines = [Collections.Generic.List[string]]::new()
+    try {
+        Assert-AegisSoakResult 1 0 "$partial`n$($case[0])" 10 -InspectFailure { } 6>&1 |
+            ForEach-Object { $lines.Add([string]$_) }
+    }
+    catch {
+        if ($_.Exception.Message -notlike 'Soak failed to confirm*' -or $lines.Count -ne 2 -or
+            $lines[1] -cne "soak_dispatch_busy_count=$($case[1])") { throw }
+        continue
+    }
+    throw 'Failed soak accepted.'
+}
+
 Assert-AegisSoakArchive @($verified, 'committed_sequence=2700', 'active_segment=3') 1350
 Assert-AegisSoakArchive @($verified, 'committed_sequence=6600', 'active_segment=7') 3300
 Assert-AegisSoakArchive @($verified, 'committed_sequence=54000', 'active_segment=53') 27000

@@ -170,6 +170,8 @@ def report_summary(args, agent_count, all_latencies, failures, elapsed):
     for failure in failures[:10]:
         print(f"failure={failure}")
     if failures:
+        # A ten-error sample can miss dispatch refusals in a mixed run.
+        print(f"dispatch_busy_count={failures.count('dispatch_busy')}")
         raise SystemExit(1)
 
 
