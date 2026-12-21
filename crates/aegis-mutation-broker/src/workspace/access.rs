@@ -42,11 +42,11 @@ pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
 pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
     use std::io;
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
-    use std::ptr::null_mut;
+    use std::ptr::{NonNull, null_mut};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{
-        ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity,
+        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity,
         GetSecurityDescriptorControl, GetSecurityDescriptorDacl, IsValidAcl, PSECURITY_DESCRIPTOR,
         SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     };
@@ -69,22 +69,38 @@ pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
             {
                 return Err(io::Error::last_os_error());
             }
+            let acl = NonNull::new(acl).ok_or_else(|| io::Error::other("missing DACL"))?;
             if control & SE_DACL_PROTECTED == 0
                 || present == 0
-                || acl.is_null()
-                || IsValidAcl(acl) == 0
-                || (*acl).AceCount != 2
+                || IsValidAcl(acl.as_ptr()) == 0
+                || acl.as_ref().AceCount != 2
             {
                 return Err(io::Error::other("invalid protected DACL"));
             }
+            let extent = usize::from(acl.as_ref().AclSize);
             let mut entries = Vec::new();
             for index in 0..2 {
                 let mut ptr = null_mut();
-                if GetAce(acl, index, &mut ptr) == 0 || ptr.is_null() {
+                if GetAce(acl.as_ptr(), index, &mut ptr) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let len = (*ptr.cast::<ACE_HEADER>()).AceSize as usize;
-                entries.push(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec());
+                let ace = NonNull::new(ptr.cast::<ACE_HEADER>())
+                    .ok_or_else(|| io::Error::other("missing ACE"))?;
+                // GetAce borrows the descriptor. Check the header and the full
+                // entry against the validated ACL before reading either one.
+                let offset = (ace.as_ptr() as usize)
+                    .checked_sub(acl.as_ptr() as usize)
+                    .filter(|&n| n >= size_of::<ACL>())
+                    .ok_or_else(|| io::Error::other("ACE outside ACL"))?;
+                let remaining = extent.saturating_sub(offset);
+                if remaining < size_of::<ACE_HEADER>() {
+                    return Err(io::Error::other("truncated ACE header"));
+                }
+                let len = usize::from(ace.read_unaligned().AceSize);
+                if !(size_of::<ACE_HEADER>()..=remaining).contains(&len) {
+                    return Err(io::Error::other("invalid ACE size"));
+                }
+                entries.push(std::slice::from_raw_parts(ace.cast::<u8>().as_ptr(), len).to_vec());
             }
             Ok(entries)
         }
@@ -162,4 +178,17 @@ pub(super) fn protect(root: &Path, create: bool) -> std::io::Result<File> {
         return Err(io::Error::other("workspace ACE mismatch"));
     }
     Ok(file)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn workspace_requires_its_protected_access_list_on_reopen() {
+    let fixture = super::tests::Fixture::new();
+    let protected = fixture.0.join("protected");
+    let ordinary = fixture.0.join("ordinary");
+    drop(protect(&protected, true).unwrap());
+    drop(protect(&protected, false).unwrap());
+    fs::create_dir(&ordinary).unwrap();
+    assert!(protect(&ordinary, false).is_err());
+    assert!(protect(&ordinary, true).is_err());
 }
