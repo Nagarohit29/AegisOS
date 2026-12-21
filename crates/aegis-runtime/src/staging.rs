@@ -777,14 +777,48 @@ fn with_private_descriptor<T>(
 
 #[cfg(windows)]
 fn create_private_payload(path: &Path, sid: &str) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    };
+    create_private_file(
+        path,
+        sid,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        0,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn create_private_record(path: &Path, sid: &str) -> io::Result<File> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_SHARE_DELETE};
+    // Only the generated record needs a rename while open. Keep staged
+    // payloads exclusive. Normalize local paths before opting into extended
+    // syntax, which otherwise treats separators and dot components literally.
+    let mut path = std::path::absolute(path)?;
+    if path.as_os_str().encode_wide().count() >= 260
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        let mut extended = OsString::from(r"\\?\");
+        extended.push(path);
+        path = extended.into();
+    }
+    create_private_file(&path, sid, FILE_GENERIC_WRITE, FILE_SHARE_DELETE)
+}
+
+#[cfg(windows)]
+fn create_private_file(path: &Path, sid: &str, access: u32, sharing: u32) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW};
     let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if path[..path.len() - 1].contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"));
+    }
     // Apply the private descriptor at creation, before writing the first byte.
     with_private_descriptor(sid, |descriptor| {
         let attrs = SECURITY_ATTRIBUTES {
@@ -793,12 +827,12 @@ fn create_private_payload(path: &Path, sid: &str) -> io::Result<File> {
             ..Default::default()
         };
         // SAFETY: Both inputs are live until CreateFileW returns. A successful
-        // handle is exclusively owned by File through staging or rollback.
+        // handle is exclusively owned by File.
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
-                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-                0,
+                access,
+                sharing,
                 &attrs,
                 CREATE_NEW,
                 0,

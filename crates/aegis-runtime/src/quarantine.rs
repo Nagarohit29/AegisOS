@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -374,7 +374,11 @@ impl QuarantineStore {
             .metadata_root
             .join("records")
             .join(format!(".{}.tmp", stored.record.operation_id));
-        let mut file = OpenOptions::new()
+        #[cfg(windows)]
+        let mut file = crate::staging::create_private_record(&temp_path, &stored.record.owner_sid)
+            .map_err(|_| QuarantineError::Storage)?;
+        #[cfg(not(windows))]
+        let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp_path)
@@ -383,6 +387,7 @@ impl QuarantineStore {
             .and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all())
             .map_err(|_| QuarantineError::Storage)?;
+        #[cfg(not(windows))]
         crate::staging::secure_path(&temp_path, &stored.record.owner_sid, false)
             .map_err(|_| QuarantineError::Storage)?;
         fs::rename(temp_path, record_path).map_err(|_| QuarantineError::Storage)
@@ -589,6 +594,64 @@ mod tests {
         {
             "S-1-5-21-100".to_owned()
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_quarantine_records_are_private_and_reopen_after_publication() {
+        use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+            SE_DACL_PROTECTED,
+        };
+        let root = temp_dir("long-record");
+        fs::create_dir_all(&root).unwrap();
+        let source = write_source(&root, "file.txt", b"keep");
+        let sid = test_sid();
+        // Keep the parent short. Only the generated metadata file crosses MAX_PATH.
+        let padding = 198_usize
+            .saturating_sub(root.as_os_str().encode_wide().count())
+            .max(1);
+        let metadata = root.join("q".repeat(padding));
+        let store = QuarantineStore::new(&metadata, 4096, 60_000).unwrap();
+        let operation = "x".repeat(72);
+        let path = store.record_path(&operation);
+        assert!(path.as_os_str().encode_wide().count() >= 260);
+        let record = store
+            .prepare(&source, &operation, "approval", &sid)
+            .unwrap();
+        let reopened = QuarantineStore::new(&metadata, 4096, 60_000).unwrap();
+        assert_eq!(reopened.get(&operation, &sid).unwrap(), record);
+        assert_eq!(fs::read(&source).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(metadata.join("records")).unwrap().count(), 1);
+
+        let file = File::open(&path).unwrap();
+        let mut descriptor = [0u32; 1024];
+        let (mut written, mut control, mut revision) = (0, 0, 0);
+        // SAFETY: The file and aligned security descriptor stay live for both calls.
+        unsafe {
+            assert_ne!(
+                GetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    descriptor.as_mut_ptr().cast(),
+                    size_of_val(&descriptor) as u32,
+                    &mut written,
+                ),
+                0
+            );
+            assert_ne!(
+                GetSecurityDescriptorControl(
+                    descriptor.as_mut_ptr().cast(),
+                    &mut control,
+                    &mut revision,
+                ),
+                0
+            );
+        }
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        drop(file);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
