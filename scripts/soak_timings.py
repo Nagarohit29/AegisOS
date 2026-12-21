@@ -9,8 +9,9 @@ STORAGE_STAGES = ("segment_open", "segment_verify", "intent_flush", "intent_publ
 
 def samples(stream):
     stores, pipes, routes, clients, connections, waits = [], [], [], [], [], []
-    syncs, lookups = [], []
+    syncs, lookups, splits = [], [], []
     groups = {b"soak_lookup_us": (lookups, 2),
+              b"soak_lookup_split_us": (splits, 3),
               b"soak_sync_us": (syncs, len(STORAGE_STAGES)),
               b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
               b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
@@ -22,7 +23,16 @@ def samples(stream):
         fields = values.split(b" ")
         if len(fields) != width or not all(f.isdigit() and len(f) <= 12 for f in fields):
             raise ValueError("invalid timing record")
+        if rows is splits and len(lookups) != len(splits) + 1:
+            raise ValueError("unpaired lookup detail")
         rows.append(tuple(map(int, fields)))
+    # Old builds only emit the original wait and authentication durations.
+    # Never infer missing details or mix partial records with older ones.
+    if splits:
+        for index, (lookup, detail) in enumerate(zip(lookups, splits, strict=True)):
+            if sum(detail) != lookup[0]:
+                raise ValueError("inconsistent lookup durations")
+            lookups[index] = lookup + detail
     # Older timing builds only report the four outer durations. Never
     # attribute a partial set of new measurements to the wrong append.
     if syncs:
@@ -111,6 +121,13 @@ def lookup_summary(lookups):
     # rejected requests can both reach the initial agent directory lookup.
     report("lookup_wait", (row[0] for row in lookups))
     report("agent_lookup", (row[1] for row in lookups))
+    if not lookups or len(lookups[0]) == 2:
+        return
+    for column, name in enumerate(("lookup_slot_wait", "lookup_prepare", "lookup_worker_start"), 2):
+        report(name, (row[column] for row in lookups))
+    wait, auth, slot, prepare, worker = max(lookups, key=lambda row: row[0])
+    print(f"slowest_lookup_wait_us={wait} slot_us={slot} prepare_us={prepare} "
+          f"worker_start_us={worker} agent_lookup_us={auth}")
 
 
 def summarize(stream, expected, *, require_connections=False):

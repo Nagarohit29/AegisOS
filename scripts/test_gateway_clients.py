@@ -365,16 +365,52 @@ class SoakTimings(unittest.TestCase):
                 self.assertEqual(self.check_logs(), 1)
         self.assertNotIn("private", self.output.getvalue())
 
+    def test_lookup_split_uses_same_slowest_wait_and_supports_older_logs(self):
+        original = self.gateway
+        self.gateway += b"soak_lookup_us=120 50\n"
+        self.assertEqual(self.check_logs(), 0)
+        self.assertNotIn("lookup_slot_wait", self.output.getvalue())
+        self.broker *= 2
+        self.gateway += b"soak_lookup_split_us=110 2 8\r\n"
+        self.gateway += original + b"soak_lookup_us=90 200\nsoak_lookup_split_us=1 0 89\n"
+        self.assertEqual(self.check_logs(2), 0)
+        report = self.output.getvalue()
+        self.assertIn("soak_timing=lookup_slot_wait samples=2 p50_ms=0.110", report)
+        self.assertIn("soak_timing=lookup_prepare samples=2 p50_ms=0.002", report)
+        self.assertIn("soak_timing=lookup_worker_start samples=2 p50_ms=0.089", report)
+        self.assertIn("slowest_lookup_wait_us=120 slot_us=110 prepare_us=2 "
+                      "worker_start_us=8 agent_lookup_us=50", report)
+
+    def test_lookup_split_rejects_unpaired_malformed_or_inconsistent_rows(self):
+        lookup = b"soak_lookup_us=10 40\n"
+        detail = b"soak_lookup_split_us=7 1 2\n"
+        original = self.gateway
+        for bad in (detail, detail + lookup, lookup + detail * 2,
+                    lookup + b"soak_lookup_split_us=7 1 1\n",
+                    lookup + b"soak_lookup_split_us=7 1 3\n",
+                    lookup + b"soak_lookup_split_us=7 private 3\n",
+                    lookup + b"soak_lookup_split_us=7 3\n"):
+            with self.subTest(bad=bad):
+                self.gateway = original + bad
+                self.assertEqual(self.check_logs(), 1)
+        self.broker *= 2
+        for partial in (lookup + detail + lookup, lookup * 2 + detail, lookup * 2 + detail * 2):
+            self.gateway = original * 2 + partial
+            self.assertEqual(self.check_logs(2), 1)
+        self.assertNotIn("private", self.output.getvalue())
+
     def test_service_report_separates_dispatch_from_waiting(self):
         sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
                   b"gateway_connection_us=1234 30000 1000 28500 200 0\n")
         self.gateway += b"soak_wait_us=100 1600 50\n"
-        self.gateway += b"soak_lookup_us=10 40\n"
+        self.gateway += b"soak_lookup_us=10 40\nsoak_lookup_split_us=7 1 2\n"
         self.assertEqual(timings.main(["--connections"], io.BytesIO(self.gateway + sample)), 0)
         report = self.output.getvalue()
         self.assertIn("soak_timing=before_dispatch samples=1 p50_ms=2.000", report)
         self.assertIn("soak_timing=before_queue samples=1 p50_ms=0.100", report)
         self.assertIn("soak_timing=lookup_wait samples=1 p50_ms=0.010", report)
+        self.assertIn("soak_timing=lookup_slot_wait samples=1 p50_ms=0.007", report)
+        self.assertIn("soak_timing=lookup_worker_start samples=1 p50_ms=0.002", report)
         self.assertIn("soak_timing=agent_lookup samples=1 p50_ms=0.040", report)
         self.assertIn("soak_timing=dispatch_queue samples=1 p50_ms=1.600", report)
         self.assertIn("soak_timing=worker_wait samples=1 p50_ms=0.050", report)

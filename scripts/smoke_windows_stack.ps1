@@ -1,6 +1,7 @@
-param([switch]$CheckRecovery)
+param([switch]$CheckRecovery, [switch]$MeasureLatency)
 
 $ErrorActionPreference = "Stop"
+if ($CheckRecovery -and $MeasureLatency) { throw 'Recovery and timing use separate workloads.' }
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $brokerExe = Join-Path $repoRoot "target\release\aegis-audit-broker.exe"
@@ -80,7 +81,8 @@ try {
         Write-Host "Recovery passed. Ten interrupted reads returned data-free 503 replies within three seconds. The same gateway resumed and four audit records verified."
         return
     }
-    Invoke-AegisTestSmoke $gatewayProcess $port $python $smokeScript
+    $timingLog = if ($MeasureLatency) { $gatewayLog } else { $null }
+    Invoke-AegisTestSmoke $gatewayProcess $port $python $smokeScript -TimingLog $timingLog
 
     Write-Host "Broker + gateway end-to-end smoke test passed, including capability denial and granted process enumeration."
 }

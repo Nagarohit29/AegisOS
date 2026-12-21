@@ -218,6 +218,10 @@ Client start lag measures delay from scheduled release to the start of HTTP work
 
 The timing build writes numeric samples to redirected test logs. The runner prints aggregate measurements and removes its temporary logs. A missing or inconsistent sample count fails the timed run. Normal builds omit the Rust timing output.
 
+For a short burst on the same isolated host, run `./scripts/smoke_windows_stack.ps1 -MeasureLatency` with the timing build and `aegisctl` in `target/release`. This uses the same smoke client and connection checks as the service comparison. Run `-CheckRecovery` separately.
+
+The optional lookup detail divides `lookup_wait` into elapsed time until the async task acquires its slot (`lookup_slot_wait`), preparation before submission (`lookup_prepare`) and time until the blocking worker starts the lookup (`lookup_worker_start`). Slot time includes waking and rescheduling the waiter. Worker time includes submission and scheduling. Neither measures CPU time alone. The slowest wait line shows all three durations and authentication from one observation. Older logs with only the aggregate wait and authentication still work. A partial set of details or a split that fails to sum to its wait invalidates the report.
+
 The optional storage breakdown separates opening and authenticating the active segment, flushing each checkpoint, publishing each replacement (including directory synchronization where applicable), and flushing the journal. These intervals sit inside the four original stages. File creation, serialization, writing, rotation and other work can account for the remainder. The slowest append line uses one observation throughout. Older four-stage logs still work.
 
 After the installed-service trial, CI runs the release storage benchmark with synthetic data in the default temporary directory on the same host. It reports whether the volume matches the service volume and checks all 1,668 appends. This separate process measures the current implementation under a different identity. It cannot attribute a previous timeout to a specific storage operation. A diagnostic success never clears a service failure.

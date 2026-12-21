@@ -115,7 +115,7 @@ function Select-AegisTimingRecord {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline=$true)][AllowEmptyString()][string]$Line)
     process {
-        if ($Line -cmatch '^(soak_(store|sync|pipe|route|wait|lookup)|gateway_(client|connection))_us=') {
+        if ($Line -cmatch '^(soak_(store|sync|pipe|route|wait|lookup|lookup_split)|gateway_(client|connection))_us=') {
             if ($Line -cnotmatch '^[a-z_]+=[0-9]{1,12}( [0-9]{1,12}){1,6}$') {
                 # Let the parser mark diagnostics incomplete without raising
                 # from a finally block and replacing a prior service error.

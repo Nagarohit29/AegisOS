@@ -539,11 +539,15 @@ async fn authenticate_for_admission(
     let queued = Instant::now();
     let result = timeout_at(deadline.into(), async {
         let slot = Arc::clone(lookup).lock_owned().await;
+        #[cfg(feature = "soak-timings")]
+        let acquired = Instant::now();
         if Instant::now() >= deadline {
             return Err(expired);
         }
         let directory = directory.to_owned();
         let token = zeroize::Zeroizing::new(token.to_owned());
+        #[cfg(feature = "soak-timings")]
+        let submitted = Instant::now();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             if Instant::now() >= deadline {
@@ -555,11 +559,18 @@ async fn authenticate_for_admission(
             #[cfg(feature = "soak-timings")]
             {
                 use std::io::Write;
+                let auth = started.elapsed().as_micros();
+                // Subtract cumulative microseconds so the parts add up even
+                // when an interval crosses a rounding boundary. Keep the
+                // original row for older readers and emit both together.
+                let wait = started.saturating_duration_since(queued).as_micros();
+                let slot_wait = acquired.saturating_duration_since(queued).as_micros();
+                let submit = submitted.saturating_duration_since(queued).as_micros();
                 let _ = writeln!(
                     io::stdout(),
-                    "soak_lookup_us={} {}",
-                    started.saturating_duration_since(queued).as_micros(),
-                    started.elapsed().as_micros(),
+                    "soak_lookup_us={wait} {auth}\nsoak_lookup_split_us={slot_wait} {} {}",
+                    submit.saturating_sub(slot_wait),
+                    wait.saturating_sub(submit),
                 );
             }
             result

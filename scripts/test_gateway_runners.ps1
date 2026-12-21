@@ -16,9 +16,13 @@ $records = @(
     'soak_pipe_us=1000 11000',
     'soak_wait_us=100 1600 50',
     'soak_lookup_us=30 40',
+    'soak_lookup_split_us=21 2 7',
     'soak_route_us=2000 21000'
 ) | Select-AegisTimingRecord
-if ($records.Count -ne 11 -or ($records -match 'private')) { throw 'Timing filter mismatch.' }
+if ($records.Count -ne 12 -or ($records -match 'private')) { throw 'Timing filter mismatch.' }
+if (('soak_lookup_split_us=1 private 3' | Select-AegisTimingRecord) -cne 'soak_wait_us=') {
+    throw 'Invalid lookup split was exposed.'
+}
 if (('soak_lookup_us=1 private' | Select-AegisTimingRecord) -cne 'soak_wait_us=') {
     throw 'Invalid lookup timing input was exposed.'
 }
@@ -31,6 +35,7 @@ $parser = Join-Path $PSScriptRoot 'soak_timings.py'
 $serviceReport = $records | & python.exe -I -B $parser --connections
 if ($LASTEXITCODE -ne 0 -or !($serviceReport -match '^soak_timing=dispatch_queue samples=1 p50_ms=1\.600 ') -or
     !($serviceReport -match '^soak_timing=lookup_wait samples=1 p50_ms=0\.030 ') -or
+    !($serviceReport -match '^soak_timing=lookup_slot_wait samples=1 p50_ms=0\.021 ') -or
     !($serviceReport -match '^soak_timing=agent_lookup samples=1 p50_ms=0\.040 ') -or
     !($serviceReport -match '^soak_timing=pipe_exchange samples=2 ') -or !($serviceReport -match '^soak_timing=worker_wait samples=1 ')) {
     throw 'Missing installed service diagnostics.'
@@ -38,6 +43,7 @@ if ($LASTEXITCODE -ne 0 -or !($serviceReport -match '^soak_timing=dispatch_queue
 $soakReport = $records | & python.exe -I -B $parser --with-connections 1
 if ($LASTEXITCODE -ne 0 -or !($soakReport -match '^soak_timing=dispatch_queue samples=1 ') -or
     !($soakReport -match '^soak_timing=before_queue samples=1 ') -or
+    !($soakReport -match '^soak_timing=lookup_worker_start samples=1 p50_ms=0\.007 ') -or
     !($soakReport -match '^soak_timing=segment_open samples=2 ') -or
     !($soakReport -match '^soak_timing=commit_publish samples=2 ')) {
     throw 'Missing isolated soak diagnostics.'
