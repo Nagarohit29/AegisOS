@@ -347,17 +347,17 @@ impl AuditStore {
     }
 
     fn recover_and_verify(&mut self) -> io::Result<()> {
-        let active_actual_len = self.visit_committed(|_| Ok(()))?;
-        self.recover_pending_tail(active_actual_len)
+        let (active, actual_len) = self.visit_committed(|_| Ok(()))?;
+        self.recover_pending_tail(active, actual_len)
     }
 
     fn visit_committed(
         &mut self,
         mut visit: impl FnMut(&AuditEvent) -> io::Result<()>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<(File, u64)> {
         let mut expected_sequence = 0_u64;
         let mut previous_mac = GENESIS_MAC.to_owned();
-        let mut active_actual_len = 0_u64;
+        let mut active = None;
         for segment_id in 1..=self.head.segment_id {
             let path = self.segment_path(segment_id);
             let is_active = segment_id == self.head.segment_id;
@@ -366,6 +366,13 @@ impl AuditStore {
             } else {
                 fs::metadata(&path)?.len()
             };
+            #[cfg(windows)]
+            let mut file = if is_active {
+                segment::open_for_recovery(&path, &mut self.segment_identity)?
+            } else {
+                File::open(&path)?
+            };
+            #[cfg(not(windows))]
             let mut file = OpenOptions::new().read(true).write(is_active).open(&path)?;
             let actual_len = file.metadata()?.len();
             if actual_len < committed_len {
@@ -374,12 +381,11 @@ impl AuditStore {
                 ));
             }
             if is_active {
-                active_actual_len = actual_len;
                 self.segment_start_sequence = expected_sequence;
                 self.segment_start_mac = previous_mac.clone();
             }
             file.seek(SeekFrom::Start(0))?;
-            let mut reader = io::BufReader::new(file.take(committed_len));
+            let mut reader = io::BufReader::new((&mut file).take(committed_len));
             let mut line = Vec::new();
             let mut offset = 0_u64;
             loop {
@@ -415,16 +421,21 @@ impl AuditStore {
                     "checkpoint byte offset does not match active segment",
                 ));
             }
+            // Preserve the verified handle through any tail repair and the
+            // checkpoint update. Never reopen a path to truncate a record.
+            if is_active {
+                active = Some((file, actual_len));
+            }
         }
         if expected_sequence != self.head.sequence || previous_mac != self.head.last_mac {
             return Err(invalid_data(
                 "trusted checkpoint does not match journal head",
             ));
         }
-        Ok(active_actual_len)
+        active.ok_or_else(|| invalid_data("missing active audit segment"))
     }
 
-    fn recover_pending_tail(&mut self, actual_len: u64) -> io::Result<()> {
+    fn recover_pending_tail(&mut self, mut file: File, actual_len: u64) -> io::Result<()> {
         let Some(pending) = self.head.pending.clone() else {
             if actual_len != self.head.byte_offset {
                 return Err(invalid_data(
@@ -452,10 +463,6 @@ impl AuditStore {
         if actual_len > expected_end {
             return Err(invalid_data("unexpected bytes follow pending audit append"));
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.segment_path(self.head.segment_id))?;
         if file.metadata()?.len() != actual_len {
             return Err(invalid_data("segment length changed during recovery"));
         }
@@ -992,6 +999,68 @@ mod tests {
         assert_eq!(fs::read(&saved).unwrap(), bytes);
         assert_eq!(fs::read(dir.join("head.json")).unwrap(), checkpoint);
         assert_eq!(store.sequence(), 1);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pending_recovery_rejects_replaced_segment_before_repair_or_promotion() {
+        for partial in [false, true] {
+            let dir = temp_dir("recovery-identity");
+            let key = [0x34; 32];
+            let mut store = AuditStore::open(&dir, key).unwrap();
+            store.append(&event("first")).unwrap();
+            fail_head_persist_after_for_test(1);
+            assert!(store.append(&event("pending")).is_err());
+            let path = store.segment_path(1);
+            if partial {
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(store.head.byte_offset + 1)
+                    .unwrap();
+            }
+            let checkpoint = fs::read(dir.join("head.json")).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let saved = dir.join("original");
+            fs::rename(&path, &saved).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(store.append(&event("blocked")).is_err());
+            assert_eq!(store.sequence(), 1);
+            assert!(store.head.pending.is_some());
+            assert_eq!(fs::read(dir.join("head.json")).unwrap(), checkpoint);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(&path).unwrap();
+            fs::rename(&saved, &path).unwrap();
+            store.append(&event("next")).unwrap();
+            drop(store);
+            assert_eq!(
+                AuditStore::open(&dir, key).unwrap().sequence(),
+                if partial { 2 } else { 3 }
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn recovery_excludes_writers_while_visiting_committed_entries() {
+        let dir = temp_dir("recovery-sharing");
+        let mut store = AuditStore::open(&dir, [0x35; 32]).unwrap();
+        store.append(&event("first")).unwrap();
+        let path = store.segment_path(1);
+        let mut visited = false;
+        store
+            .visit_committed(|_| {
+                visited = true;
+                assert!(File::options().append(true).open(&path).is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(visited);
+        File::options().append(true).open(&path).unwrap();
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }

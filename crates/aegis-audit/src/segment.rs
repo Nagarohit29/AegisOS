@@ -39,13 +39,22 @@ fn identity(file: &File) -> io::Result<Option<Identity>> {
 }
 
 pub(super) fn open(path: &Path, prior: &mut Option<Identity>) -> io::Result<File> {
+    open_checked(path, prior, OpenOptions::new().append(true))
+}
+
+pub(super) fn open_for_recovery(path: &Path, prior: &mut Option<Identity>) -> io::Result<File> {
+    // Only recovery can truncate a verified, incomplete pending record.
+    open_checked(path, prior, OpenOptions::new().write(true))
+}
+
+fn open_checked(
+    path: &Path,
+    prior: &mut Option<Identity>,
+    options: &mut OpenOptions,
+) -> io::Result<File> {
     // Obtain fresh rights by name and prevent replacement or concurrent writes
     // from before verification through publication of the committed checkpoint.
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)?;
+    let file = options.read(true).share_mode(FILE_SHARE_READ).open(path)?;
     check_identity(prior, identity(&file)?)?;
     Ok(file)
 }
