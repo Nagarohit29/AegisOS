@@ -54,6 +54,7 @@ impl Gateway {
             agent,
             limits: Arc::default(),
             session: GatewaySession {
+                lookup: Arc::default(),
                 dispatch: Arc::default(),
                 sid: "S-1-5-21-100".into(),
                 session_id: 1,
@@ -349,6 +350,72 @@ fn overloaded_queue_replies_before_client_timeout_and_never_runs_the_refused_rea
 }
 
 #[test]
+fn initial_lookup_yields_to_network_work_and_expires_without_dispatch() {
+    let gateway = Gateway::new();
+    let runtime = Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    // Occupy the only blocking thread. The socket task can still reject
+    // invalid headers and expire this read without accessing the store.
+    let (release, held) = std::sync::mpsc::channel();
+    let worker = runtime.spawn_blocking(move || held.recv_timeout(Duration::from_secs(3)));
+    let dispatch = gateway.session.dispatch.try_lock().unwrap();
+    runtime.block_on(async {
+        let mut waiting = std::pin::pin!(route_request(
+            gateway.request(INFO),
+            PORT,
+            &gateway.directory,
+            gateway.audit.clone(),
+            &gateway.session,
+            &gateway.limits,
+            Instant::now() + Duration::from_millis(100),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        {
+            let limits = gateway.limits.lock().unwrap();
+            assert_eq!(limits.windows["__global__"].count, 1);
+            assert!(!limits.windows.contains_key(&gateway.agent.id));
+        }
+        let mut invalid = gateway.request(INFO);
+        invalid.headers_mut().remove(AUTHORIZATION);
+        let refused = route_request(
+            invalid,
+            PORT,
+            &gateway.directory,
+            gateway.audit.clone(),
+            &gateway.session,
+            &gateway.limits,
+            Instant::now() + CONNECTION_TIMEOUT,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(waiting.await.status(), StatusCode::REQUEST_TIMEOUT);
+        // Cancellation must leave the slot with the queued worker.
+        assert!(gateway.session.lookup.try_lock().is_err());
+    });
+    drop(dispatch);
+    release.send(()).unwrap();
+    runtime.block_on(worker).unwrap().unwrap();
+    drop(runtime);
+    assert!(gateway.session.lookup.try_lock().is_ok());
+    assert!(
+        !gateway
+            .limits
+            .lock()
+            .unwrap()
+            .windows
+            .contains_key(&gateway.agent.id)
+    );
+    assert!(gateway.audit.events.lock().unwrap().is_empty());
+}
+
+#[test]
 fn fully_buffered_request_is_reauthenticated_after_waiting_for_dispatch() {
     let gateway = Gateway::new();
     let runtime = Builder::new_current_thread().enable_time().build().unwrap();
@@ -362,12 +429,25 @@ fn fully_buffered_request_is_reauthenticated_after_waiting_for_dispatch() {
         &gateway.limits,
         Instant::now() + CONNECTION_TIMEOUT,
     ));
-    // Full is immediately ready. The only wait before the worker is for
-    // the occupied dispatch slot, so revocation happens after admission.
-    runtime.block_on(std::future::poll_fn(|cx| {
-        assert!(queued.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
-    }));
+    // Wait for the initial lookup to charge the agent. The Full body is
+    // immediately ready, so the same poll reaches the occupied dispatch slot.
+    runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| {
+                assert!(queued.as_mut().poll(cx).is_pending());
+                let limits = gateway.limits.lock().unwrap();
+                if let Some(window) = limits.windows.get(&gateway.agent.id) {
+                    assert_eq!(window.count, 1);
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("authenticated request never reached dispatch");
+    });
     let mut store = AgentStore::load(&gateway.directory).unwrap();
     assert!(store.revoke_agent(&gateway.agent.id).unwrap());
     drop(hold);

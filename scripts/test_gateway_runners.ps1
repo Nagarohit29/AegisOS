@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "gateway_test_support.ps1")
 
 # Exercise the exact reporting path with synthetic input. Private log text
-# must be discarded and all four waiting measurements must reach Python.
+# must be discarded and the bounded timing fields must reach Python.
 $records = @(
     'irrelevant private message',
     'gateway_client_us=1234 100 200 30000 31000 200 0',
@@ -15,9 +15,13 @@ $records = @(
     'soak_pipe_us=1000 7000',
     'soak_pipe_us=1000 11000',
     'soak_wait_us=100 1600 50',
+    'soak_lookup_us=30 40',
     'soak_route_us=2000 21000'
 ) | Select-AegisTimingRecord
-if ($records.Count -ne 10 -or ($records -match 'private')) { throw 'Timing filter mismatch.' }
+if ($records.Count -ne 11 -or ($records -match 'private')) { throw 'Timing filter mismatch.' }
+if (('soak_lookup_us=1 private' | Select-AegisTimingRecord) -cne 'soak_wait_us=') {
+    throw 'Invalid lookup timing input was exposed.'
+}
 if (('soak_sync_us=1 private 3' | Select-AegisTimingRecord) -cne 'soak_wait_us=') {
     throw 'Invalid storage timing input was exposed.'
 }
@@ -26,6 +30,8 @@ if ($invalid -cne 'soak_wait_us=') { throw 'Invalid timing input was exposed.' }
 $parser = Join-Path $PSScriptRoot 'soak_timings.py'
 $serviceReport = $records | & python.exe -I -B $parser --connections
 if ($LASTEXITCODE -ne 0 -or !($serviceReport -match '^soak_timing=dispatch_queue samples=1 p50_ms=1\.600 ') -or
+    !($serviceReport -match '^soak_timing=lookup_wait samples=1 p50_ms=0\.030 ') -or
+    !($serviceReport -match '^soak_timing=agent_lookup samples=1 p50_ms=0\.040 ') -or
     !($serviceReport -match '^soak_timing=pipe_exchange samples=2 ') -or !($serviceReport -match '^soak_timing=worker_wait samples=1 ')) {
     throw 'Missing installed service diagnostics.'
 }

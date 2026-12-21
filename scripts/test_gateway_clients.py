@@ -356,10 +356,13 @@ class SoakTimings(unittest.TestCase):
         sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
                   b"gateway_connection_us=1234 30000 1000 28500 200 0\n")
         self.gateway += b"soak_wait_us=100 1600 50\n"
+        self.gateway += b"soak_lookup_us=10 40\n"
         self.assertEqual(timings.main(["--connections"], io.BytesIO(self.gateway + sample)), 0)
         report = self.output.getvalue()
         self.assertIn("soak_timing=before_dispatch samples=1 p50_ms=2.000", report)
         self.assertIn("soak_timing=before_queue samples=1 p50_ms=0.100", report)
+        self.assertIn("soak_timing=lookup_wait samples=1 p50_ms=0.010", report)
+        self.assertIn("soak_timing=agent_lookup samples=1 p50_ms=0.040", report)
         self.assertIn("soak_timing=dispatch_queue samples=1 p50_ms=1.600", report)
         self.assertIn("soak_timing=worker_wait samples=1 p50_ms=0.050", report)
         self.assertIn("soak_timing=pipe_connect samples=2 p50_ms=1.000", report)
@@ -373,6 +376,11 @@ class SoakTimings(unittest.TestCase):
         args = ["--with-connections", "1"]
         stream = self.broker + self.gateway + client + gateway
         self.assertEqual(timings.main(args, io.BytesIO(stream)), 0)
+        lookup = b"soak_lookup_us=10 40\n"
+        self.assertEqual(timings.main(args, io.BytesIO(stream + lookup)), 0)
+        self.assertEqual(timings.main(args, io.BytesIO(stream + lookup * 2)), 1)
+        self.assertEqual(timings.main(args, io.BytesIO(stream + b"soak_lookup_us=1 private\n")), 1)
+        self.assertNotIn("private", self.output.getvalue())
         self.assertIn("connection_pairs=1 unmatched_clients=0", self.output.getvalue())
         self.assertEqual(timings.main(args, io.BytesIO(self.broker + self.gateway)), 1)
         failure = b"gateway_client_us=1234 200 300 0 3000300 0 3\n"

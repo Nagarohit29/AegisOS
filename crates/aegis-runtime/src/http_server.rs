@@ -42,6 +42,7 @@ pub const DEFAULT_LOCAL_PORT: u16 = 37_651;
 
 #[derive(Clone)]
 struct GatewaySession {
+    lookup: Arc<tokio::sync::Mutex<()>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     sid: String,
     session_id: u32,
@@ -55,6 +56,7 @@ pub fn serve_local(port: u16) -> io::Result<()> {
     // A read-only gateway must never consume an approval, even from an older
     // client. Leave both the local activation pipe and approval store unopened.
     let gateway_session = GatewaySession {
+        lookup: Arc::default(),
         dispatch: Arc::default(),
         sid: local_control::current_process_sid()?,
         session_id: local_control::current_process_session_id()?,
@@ -353,10 +355,15 @@ where
         );
     };
 
-    let agent_id = match authenticate(store_directory, token) {
-        Ok((_, id)) => id,
-        Err((status, code)) => return response(status, AgentResponse::failure(unknown_id, code)),
-    };
+    let agent_id =
+        match authenticate_for_admission(store_directory, token, &gateway_session.lookup, deadline)
+            .await
+        {
+            Ok(id) => id,
+            Err((status, code)) => {
+                return response(status, AgentResponse::failure(unknown_id, code));
+            }
+        };
     if !rate_limiter
         .lock()
         .expect("rate limiter mutex poisoned")
@@ -384,7 +391,7 @@ where
     };
 
     // Wait asynchronously so a slow journal cannot stall socket I/O. Await
-    // the slot before spawning so there is at most one blocking job, even if
+    // the slot before spawning so there is at most one dispatch job, even if
     // a connection times out while that job is completing its audit pair.
     let queued = Instant::now();
     let queue_deadline = (queued + MAX_DISPATCH_WAIT).min(deadline);
@@ -516,6 +523,57 @@ fn dispatch_read(
         );
     }
     response(response_status(&result), result)
+}
+
+// Directory enumeration and file reads can stall even for a small store.
+// Keep them off the socket thread. A cancelled connection cannot cancel a
+// running blocking task, so that task must retain the single lookup slot.
+async fn authenticate_for_admission(
+    directory: &Path,
+    token: &str,
+    lookup: &Arc<tokio::sync::Mutex<()>>,
+    deadline: Instant,
+) -> Result<String, (StatusCode, &'static str)> {
+    let expired = (StatusCode::REQUEST_TIMEOUT, "request_timeout");
+    #[cfg(feature = "soak-timings")]
+    let queued = Instant::now();
+    let result = timeout_at(deadline.into(), async {
+        let slot = Arc::clone(lookup).lock_owned().await;
+        if Instant::now() >= deadline {
+            return Err(expired);
+        }
+        let directory = directory.to_owned();
+        let token = zeroize::Zeroizing::new(token.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            if Instant::now() >= deadline {
+                return Err(expired);
+            }
+            #[cfg(feature = "soak-timings")]
+            let started = Instant::now();
+            let result = authenticate(&directory, &token).map(|(_, id)| id);
+            #[cfg(feature = "soak-timings")]
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stdout(),
+                    "soak_lookup_us={} {}",
+                    started.saturating_duration_since(queued).as_micros(),
+                    started.elapsed().as_micros(),
+                );
+            }
+            result
+        })
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "agent_store_unavailable"))?
+    })
+    .await
+    .map_err(|_| expired)?;
+    // A ready task can win the same poll as the connection timeout.
+    if Instant::now() >= deadline {
+        return Err(expired);
+    }
+    result
 }
 
 fn authenticate(

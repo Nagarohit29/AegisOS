@@ -9,8 +9,9 @@ STORAGE_STAGES = ("segment_open", "segment_verify", "intent_flush", "intent_publ
 
 def samples(stream):
     stores, pipes, routes, clients, connections, waits = [], [], [], [], [], []
-    syncs = []
-    groups = {b"soak_sync_us": (syncs, len(STORAGE_STAGES)),
+    syncs, lookups = [], []
+    groups = {b"soak_lookup_us": (lookups, 2),
+              b"soak_sync_us": (syncs, len(STORAGE_STAGES)),
               b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
               b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
     for line in stream:
@@ -30,7 +31,7 @@ def samples(stream):
             nested = (opened + verified, intent + published, record, commit + replaced)
             if any(part > total for part, total in zip(nested, store, strict=True)):
                 raise ValueError("inconsistent storage durations")
-    return stores, pipes, routes, clients, connections, waits, syncs
+    return stores, pipes, routes, clients, connections, waits, syncs, lookups
 
 
 def report(stage, values):
@@ -105,8 +106,16 @@ def storage_summary(stores, syncs):
         f"{name}_us={value}" for name, value in zip(STORAGE_STAGES, syncs[index], strict=True)))
 
 
+def lookup_summary(lookups):
+    # Do not associate rows with a particular client. Authenticated and
+    # rejected requests can both reach the initial agent directory lookup.
+    report("lookup_wait", (row[0] for row in lookups))
+    report("agent_lookup", (row[1] for row in lookups))
+
+
 def summarize(stream, expected, *, require_connections=False):
-    stores, pipes, routes, clients, connections, waits, syncs = samples(stream)
+    stores, pipes, routes, clients, connections, waits, syncs, lookups = samples(stream)
+    lookup_summary(lookups)
     valid = True
     if require_connections or clients or connections:
         valid = connection_summary(clients, connections)
@@ -115,6 +124,8 @@ def summarize(stream, expected, *, require_connections=False):
         valid = valid and sum(row[-1] == 0 and row[4] == 200 for row in connections) == expected
         valid = valid and all(row[-1] in (0, 1) for row in connections)
     storage_summary(stores, syncs)
+    if lookups and len(lookups) != expected:
+        valid = False
     for rows, names in (
         (waits, ("before_queue", "dispatch_queue", "worker_wait")),
         (pipes, ("connect", "exchange")),
@@ -147,11 +158,12 @@ def summarize(stream, expected, *, require_connections=False):
 def main(args, stream):
     try:
         if len(args) == 2 and args[0] == "--storage":
-            stores, _, _, _, _, _, syncs = samples(stream)
+            stores, _, _, _, _, _, syncs, _ = samples(stream)
             storage_summary(stores, syncs)
             complete = bool(syncs) and len(stores) == int(args[1])
         elif args == ["--connections"]:
-            _, pipes, routes, clients, connections, waits, _ = samples(stream)
+            _, pipes, routes, clients, connections, waits, _, lookups = samples(stream)
+            lookup_summary(lookups)
             # Preserve partial evidence when the child exits on a timeout.
             # Each pipe sample is one append, not an entire HTTP request.
             report("before_queue", (row[0] for row in waits))
