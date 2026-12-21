@@ -22,11 +22,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
+enum Mode {
+    Console,
+    Service,
+    Verify,
+    VerifyReadOnly,
+}
+
+fn parse_args() -> std::io::Result<(Mode, BrokerConfig)> {
     let mut args = std::env::args().skip(1);
     let mut service = false;
     let mut console = false;
     let mut verify = false;
+    let mut read_only = false;
     let mut data_dir: Option<PathBuf> = None;
     let mut client_sid: Option<String> = None;
     let mut pipe_name = DEFAULT_PIPE_NAME.to_owned();
@@ -36,6 +44,7 @@ fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
             "--service" => service = true,
             "--console" => console = true,
             "--verify" => verify = true,
+            "--verify-read-only" => read_only = true,
             "--data-dir" => {
                 data_dir = Some(args.next().map(PathBuf::from).ok_or_else(|| {
                     std::io::Error::new(
@@ -63,7 +72,7 @@ fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
             "--help" | "-h" => {
                 println!("AegisOS authenticated audit broker");
                 println!(
-                    "Usage: aegis-audit-broker --console|--service --data-dir PATH --client-sid SID [--pipe-name NAME] | --verify --data-dir PATH"
+                    "Usage: aegis-audit-broker --console|--service --data-dir PATH --client-sid SID [--pipe-name NAME] | --verify --data-dir PATH | --verify-read-only --data-dir PATH"
                 );
                 println!(
                     "The broker exposes append-only local IPC; it does not open network listeners."
@@ -82,18 +91,28 @@ fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
         }
     }
 
-    if service as u8 + console as u8 + verify as u8 != 1 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "select exactly one of --service, --console, or --verify",
-        ));
-    }
+    let mode = match (service, console, verify, read_only) {
+        (true, false, false, false) => Mode::Service,
+        (false, true, false, false) => Mode::Console,
+        (false, false, true, false) => Mode::Verify,
+        (false, false, false, true) => Mode::VerifyReadOnly,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                if read_only {
+                    "--verify-read-only cannot be combined with another mode"
+                } else {
+                    "select exactly one of --service, --console, or --verify"
+                },
+            ));
+        }
+    };
     let data_dir = data_dir.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "--data-dir is required")
     })?;
     let client_sid = match client_sid {
         Some(sid) => sid,
-        None if verify => String::new(),
+        None if verify || read_only => String::new(),
         None => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -102,8 +121,7 @@ fn parse_args() -> std::io::Result<(bool, bool, BrokerConfig)> {
         }
     };
     Ok((
-        service,
-        verify,
+        mode,
         BrokerConfig {
             data_dir,
             client_sid,
@@ -120,7 +138,7 @@ fn run() -> std::io::Result<()> {
     {
         return aegis_audit::managed::serve();
     }
-    let (service, verify, config) = match parse_args() {
+    let (mode, config) = match parse_args() {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Ok(()),
         Err(error) => return Err(error),
@@ -128,23 +146,26 @@ fn run() -> std::io::Result<()> {
 
     #[cfg(windows)]
     {
-        if service {
-            service_dispatcher(config)
-        } else if verify {
-            verify_store(config)
-        } else {
-            run_console(config)
+        match mode {
+            Mode::Service => service_dispatcher(config),
+            Mode::Console => run_console(config),
+            Mode::Verify => verify_store(config),
+            Mode::VerifyReadOnly => {
+                let directory = &config.data_dir;
+                let sequence = aegis_audit::protected_key::load_existing(directory)
+                    .and_then(|key| AuditStore::verify_read_only(directory, key))
+                    .map_err(|_| {
+                        std::io::Error::other("archive unavailable or requires recovery")
+                    })?;
+                println!("audit_archive_verified=true");
+                println!("committed_sequence={sequence}");
+                Ok(())
+            }
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (
-            service,
-            verify,
-            config.data_dir,
-            config.client_sid,
-            config.pipe_name,
-        );
+        let _ = (mode, config.data_dir, config.client_sid, config.pipe_name);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "the audit broker requires Windows",

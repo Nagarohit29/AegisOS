@@ -99,6 +99,12 @@ struct CheckpointTiming {
     publish: std::time::Duration,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveAccess {
+    ReadOnly,
+    Recovery,
+}
+
 /// A bounded-segment HMAC journal. Callers must provide a secret key obtained
 /// from a broker-protected key store; never accept a key from the gateway.
 pub struct AuditStore {
@@ -140,20 +146,7 @@ impl AuditStore {
         lock.lock_exclusive()?;
         let head_path = directory.join("head.json");
         let store = if head_path.exists() {
-            let bytes = read_bounded(&head_path, MAX_RECORD_BYTES)?;
-            let head: Head = serde_json::from_slice(&bytes).map_err(invalid_data)?;
-            let mut store = Self {
-                directory,
-                key,
-                head,
-                segment_records,
-                segment_start_sequence: 0,
-                segment_start_mac: GENESIS_MAC.to_owned(),
-                #[cfg(windows)]
-                segment_identity: None,
-                _lock: lock,
-            };
-            store.verify_checkpoint()?;
+            let mut store = Self::load_checkpoint(directory, key, segment_records, lock)?;
             store.recover_and_verify()?;
             store
         } else {
@@ -194,8 +187,49 @@ impl AuditStore {
             store.persist_head()?;
             store
         };
-        store.remove_empty_orphan_segments()?;
+        store.check_orphan_segments(ArchiveAccess::Recovery)?;
         Ok(store)
+    }
+
+    fn load_checkpoint(
+        directory: PathBuf,
+        key: [u8; 32],
+        segment_records: u64,
+        lock: File,
+    ) -> io::Result<Self> {
+        let bytes = read_bounded(&directory.join("head.json"), MAX_RECORD_BYTES)?;
+        let store = Self {
+            directory,
+            key,
+            head: serde_json::from_slice(&bytes).map_err(invalid_data)?,
+            segment_records,
+            segment_start_sequence: 0,
+            segment_start_mac: GENESIS_MAC.to_owned(),
+            #[cfg(windows)]
+            segment_identity: None,
+            _lock: lock,
+        };
+        store.verify_checkpoint()?;
+        Ok(store)
+    }
+
+    /// Authenticate an existing, quiescent archive without creating files,
+    /// promoting a pending tail or removing an orphan. Never return a writable
+    /// store to the caller holding only a shared lock.
+    pub fn verify_read_only(directory: impl Into<PathBuf>, key: [u8; 32]) -> io::Result<u64> {
+        let directory = directory.into();
+        let lock = File::open(directory.join("broker.lock"))?;
+        FileExt::try_lock_shared(&lock)?;
+        let mut store = Self::load_checkpoint(directory, key, DEFAULT_SEGMENT_RECORDS, lock)?;
+        if store.head.pending.is_some() || store.directory.join("head.json.tmp").try_exists()? {
+            return Err(invalid_data("archive requires recovery"));
+        }
+        let (_active, actual_len) = store.scan_committed(ArchiveAccess::ReadOnly, |_| Ok(()))?;
+        if actual_len != store.head.byte_offset {
+            return Err(invalid_data("unexpected bytes after committed records"));
+        }
+        store.check_orphan_segments(ArchiveAccess::ReadOnly)?;
+        Ok(store.head.sequence)
     }
 
     pub fn append(&mut self, event: &AuditEvent) -> io::Result<()> {
@@ -353,6 +387,14 @@ impl AuditStore {
 
     fn visit_committed(
         &mut self,
+        visit: impl FnMut(&AuditEvent) -> io::Result<()>,
+    ) -> io::Result<(File, u64)> {
+        self.scan_committed(ArchiveAccess::Recovery, visit)
+    }
+
+    fn scan_committed(
+        &mut self,
+        access: ArchiveAccess,
         mut visit: impl FnMut(&AuditEvent) -> io::Result<()>,
     ) -> io::Result<(File, u64)> {
         let mut expected_sequence = 0_u64;
@@ -367,13 +409,23 @@ impl AuditStore {
                 fs::metadata(&path)?.len()
             };
             #[cfg(windows)]
-            let mut file = if is_active {
+            let mut file = if access == ArchiveAccess::ReadOnly {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&path)?
+            } else if is_active {
                 segment::open_for_recovery(&path, &mut self.segment_identity)?
             } else {
                 File::open(&path)?
             };
             #[cfg(not(windows))]
-            let mut file = OpenOptions::new().read(true).write(is_active).open(&path)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(is_active && access == ArchiveAccess::Recovery)
+                .open(&path)?;
             let actual_len = file.metadata()?.len();
             if actual_len < committed_len {
                 return Err(invalid_data(
@@ -390,7 +442,10 @@ impl AuditStore {
             let mut offset = 0_u64;
             loop {
                 line.clear();
-                let count = reader.read_until(b'\n', &mut line)?;
+                let count = reader
+                    .by_ref()
+                    .take(MAX_RECORD_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut line)?;
                 if count == 0 {
                     break;
                 }
@@ -589,7 +644,7 @@ impl AuditStore {
         Ok(())
     }
 
-    fn remove_empty_orphan_segments(&self) -> io::Result<()> {
+    fn check_orphan_segments(&self, access: ArchiveAccess) -> io::Result<()> {
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -601,6 +656,9 @@ impl AuditStore {
                 .and_then(|s| s.strip_suffix(".jsonl"))
                 .and_then(|s| s.parse::<u64>().ok())
             {
+                if id > self.head.segment_id && access == ArchiveAccess::ReadOnly {
+                    return Err(invalid_data("unexpected uncommitted audit segment"));
+                }
                 if id > self.head.segment_id && entry.metadata()?.len() == 0 {
                     fs::remove_file(entry.path())?;
                 } else if id > self.head.segment_id {
@@ -812,11 +870,14 @@ pub mod protected_key {
 
     const ENTROPY: &[u8] = b"AegisOS audit broker key v1";
 
+    pub fn load_existing(directory: &Path) -> io::Result<[u8; 32]> {
+        unprotect(&read_bounded(&directory.join("audit-key.dpapi"), 4096)?)
+    }
+
     pub fn load_or_create(directory: &Path) -> io::Result<[u8; 32]> {
         let path = directory.join("audit-key.dpapi");
         if path.exists() {
-            let encrypted = read_bounded(&path, 4096)?;
-            return unprotect(&encrypted);
+            return load_existing(directory);
         }
         let mut key = [0_u8; 32];
         getrandom::fill(&mut key).map_err(|error| io::Error::other(error.to_string()))?;
@@ -1278,6 +1339,94 @@ mod tests {
             drop(reopened);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn inspect_authenticates_rotated_history_and_refuses_a_live_writer() {
+        let dir = temp_dir("inspect-rotated");
+        let key = [0x72; 32];
+        assert!(AuditStore::verify_read_only(&dir, key).is_err());
+        assert!(!dir.exists());
+        let mut store = AuditStore::open_with_segment_limit(&dir, key, 1).unwrap();
+        store.append(&event("first")).unwrap();
+        store.append(&event("second")).unwrap();
+        let first = store.segment_path(1);
+        let active = store.segment_path(2);
+        assert!(AuditStore::verify_read_only(&dir, key).is_err());
+        drop(store);
+        assert!(AuditStore::verify_read_only(&dir, [1; 32]).is_err());
+        #[cfg(windows)]
+        let reader = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&active)
+                .unwrap()
+        };
+        assert_eq!(AuditStore::verify_read_only(&dir, key).unwrap(), 2);
+        #[cfg(windows)]
+        drop(reader);
+        let bytes = fs::read(&first).unwrap();
+        let altered = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("first", "other");
+        fs::write(&first, &altered).unwrap();
+        assert!(AuditStore::verify_read_only(&dir, key).is_err());
+        assert_eq!(fs::read(&first).unwrap(), altered.as_bytes());
+        fs::write(&first, bytes).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&active)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert!(AuditStore::verify_read_only(&dir, key).is_err());
+        assert!(fs::read(active).unwrap().ends_with(b"x"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inspect_preserves_both_interrupted_tails_for_normal_recovery() {
+        for partial in [false, true] {
+            let dir = temp_dir("inspect-pending");
+            let key = [0x73; 32];
+            prepare_interrupted_append(&dir, key, &event("pending"), partial);
+            let head = dir.join("head.json");
+            let segment = dir.join("segment-00000000000000000001.jsonl");
+            let checkpoint = fs::read(&head).unwrap();
+            let tail = fs::read(&segment).unwrap();
+            assert!(AuditStore::verify_read_only(&dir, key).is_err());
+            assert_eq!(fs::read(head).unwrap(), checkpoint);
+            assert_eq!(fs::read(segment).unwrap(), tail);
+            let recovered = AuditStore::open(&dir, key).unwrap();
+            let count = u64::from(!partial);
+            assert_eq!(recovered.sequence(), count);
+            drop(recovered);
+            assert_eq!(AuditStore::verify_read_only(&dir, key).unwrap(), count);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn inspect_rejects_unpublished_files_without_cleaning_them_up() {
+        let dir = temp_dir("inspect-orphan");
+        let key = [0x74; 32];
+        let store = AuditStore::open(&dir, key).unwrap();
+        let orphan = store.segment_path(2);
+        drop(store);
+        for (path, bytes) in [
+            (dir.join("head.json.tmp"), &b"incomplete"[..]),
+            (orphan.clone(), &b"unexpected"[..]),
+            (orphan, &b""[..]),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(AuditStore::verify_read_only(&dir, key).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

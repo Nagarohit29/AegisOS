@@ -70,6 +70,7 @@ fn help_describes_modes_without_opening_a_store() {
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains("--console|--service"));
         assert!(help.contains("--verify --data-dir PATH"));
+        assert!(help.contains("--verify-read-only --data-dir PATH"));
     }
     broker.assert_empty();
 }
@@ -93,6 +94,13 @@ fn invalid_modes_and_missing_identity_fail_before_storage() {
         broker.expect_error(&[mode, "--data-dir", "archive"], "--client-sid is required");
     }
     broker.expect_error(&["--verify"], "--data-dir is required");
+    broker.expect_error(&["--verify-read-only"], "--data-dir is required");
+    for mode in ["--service", "--console", "--verify"] {
+        broker.expect_error(
+            &[mode, "--verify-read-only", "--data-dir", "archive"],
+            "--verify-read-only cannot be combined with another mode",
+        );
+    }
     broker.expect_error(&["--unknown"], "unknown argument: --unknown");
     broker.assert_empty();
 }
@@ -111,6 +119,51 @@ fn incomplete_options_identify_the_missing_value() {
         );
     }
     broker.assert_empty();
+}
+
+#[cfg(windows)]
+#[test]
+fn read_only_verification_never_initializes_or_repairs_storage() {
+    let broker = Broker::new("inspect");
+    let args = ["--verify-read-only", "--data-dir", "test archive"];
+    let refused = "archive unavailable or requires recovery";
+    broker.expect_error(&args, refused);
+    broker.assert_empty();
+    let directory = broker.0.join("test archive");
+    fs::create_dir(&directory).unwrap();
+    broker.expect_error(&args, refused);
+    assert!(fs::read_dir(&directory).unwrap().next().is_none());
+
+    let init = broker.run(&["--verify", "--data-dir", "test archive"]);
+    assert!(init.status.success());
+    let report = broker.run(&args);
+    assert!(report.status.success() && report.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(report.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["audit_archive_verified=true", "committed_sequence=0"]
+    );
+    let head = directory.join("head.json");
+    let checkpoint = fs::read(&head).unwrap();
+    for name in [
+        "broker.lock",
+        "head.json",
+        "audit-key.dpapi",
+        "segment-00000000000000000001.jsonl",
+    ] {
+        let file = directory.join(name);
+        let saved = file.with_extension("saved");
+        fs::rename(&file, &saved).unwrap();
+        broker.expect_error(&args, refused);
+        assert!(!file.exists());
+        fs::rename(saved, file).unwrap();
+    }
+    assert_eq!(fs::read(&head).unwrap(), checkpoint);
+    fs::write(&head, b"private-log-text").unwrap();
+    broker.expect_error(&args, refused);
+    assert_eq!(fs::read(head).unwrap(), b"private-log-text");
 }
 
 #[cfg(windows)]
@@ -156,7 +209,7 @@ fn unavailable_directory_does_not_report_success_or_replace_existing_data() {
 #[test]
 fn valid_configuration_requires_windows_and_leaves_no_state() {
     let broker = Broker::new("unsupported");
-    for mode in ["--verify", "--service", "--console"] {
+    for mode in ["--verify", "--verify-read-only", "--service", "--console"] {
         broker.expect_error(
             &[mode, "--data-dir", "archive", "--client-sid", "S-1-5-18"],
             "the audit broker requires Windows",
