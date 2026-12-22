@@ -60,7 +60,7 @@ try {
             throw 'Broker build or permissions changed unexpectedly.'
         }
         & $manage -Action Start
-        Write-Host "audit_stage=$($version.Stage) mode=release starting_sequence=$($before.Sequence)"
+        Write-Host "audit_stage=$($version.Stage) mode=release starting_sequence=$($before.Sequence) order=forward"
         try {
             & $smoke
         }
@@ -72,11 +72,21 @@ try {
             try { & $smoke -MeasureLatency } catch { Write-Warning 'Diagnostic smoke also failed.' }
             throw $originalFailure
         }
-        Write-Host "audit_stage=$($version.Stage) mode=diagnostic"
+        Write-Host "audit_stage=$($version.Stage) mode=diagnostic order=forward"
         & $smoke -MeasureLatency
+        # Repeat in reverse on the same service. Both pairs must pass with
+        # their original clients, timeouts and fresh gateway processes.
+        Write-Host "audit_stage=$($version.Stage) mode=diagnostic order=reverse"
+        & $smoke -MeasureLatency
+        Write-Host "audit_stage=$($version.Stage) mode=release order=reverse"
+        & $smoke
         & $manage -Action Stop
         $after = Get-TestAuditHistory $data
         Assert-TestAuditContinuity $before $after
+        # Each complete two-round smoke makes 135 audited calls.
+        if (($after.Sequence - $before.Sequence) -ne (4 * 135)) {
+            throw 'Unexpected number of appends across the four service smoke runs.'
+        }
         Write-Host "audit_stage=$($version.Stage) before=$($before.Sequence) after=$($after.Sequence) continuity=passed"
         $before = $after
     }

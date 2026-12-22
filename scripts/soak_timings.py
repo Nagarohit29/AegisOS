@@ -9,9 +9,10 @@ STORAGE_STAGES = ("segment_open", "segment_verify", "intent_flush", "intent_publ
 
 def samples(stream):
     stores, pipes, routes, clients, connections, waits = [], [], [], [], [], []
-    syncs, lookups, splits = [], [], []
+    syncs, lookups, splits, guards = [], [], [], []
     groups = {b"soak_lookup_us": (lookups, 2),
               b"soak_lookup_split_us": (splits, 3),
+              b"soak_lookup_guard_us": (guards, 4),
               b"soak_sync_us": (syncs, len(STORAGE_STAGES)),
               b"soak_wait_us": (waits, 3), b"soak_store_us": (stores, 4), b"soak_pipe_us": (pipes, 2), b"soak_route_us": (routes, 2),
               b"gateway_client_us": (clients, 7), b"gateway_connection_us": (connections, 6)}
@@ -25,6 +26,8 @@ def samples(stream):
             raise ValueError("invalid timing record")
         if rows is splits and len(lookups) != len(splits) + 1:
             raise ValueError("unpaired lookup detail")
+        if rows is guards and not (len(lookups) == len(splits) == len(guards) + 1):
+            raise ValueError("unpaired lookup guard")
         rows.append(tuple(map(int, fields)))
     # Old builds only emit the original wait and authentication durations.
     # Never infer missing details or mix partial records with older ones.
@@ -33,6 +36,12 @@ def samples(stream):
             if sum(detail) != lookup[0]:
                 raise ValueError("inconsistent lookup durations")
             lookups[index] = lookup + detail
+    if guards:
+        for index, (lookup, guard) in enumerate(zip(lookups, guards, strict=True)):
+            valid, held, output, gap = guard
+            if valid not in (0, 1) or output > held or (not valid and (held or output or gap)):
+                raise ValueError("inconsistent guard durations")
+            lookups[index] = lookup + guard
     # Older timing builds only report the four outer durations. Never
     # attribute a partial set of new measurements to the wrong append.
     if syncs:
@@ -116,6 +125,35 @@ def storage_summary(stores, syncs):
         f"{name}_us={value}" for name, value in zip(STORAGE_STAGES, syncs[index], strict=True)))
 
 
+def guard_summary(lookups):
+    # A row describes the preceding owner. A gap can include idle time,
+    # so only report a handoff if the waiter predates the release marker.
+    report("lookup_hold", (row[6] for row in lookups if row[5]))
+    report("lookup_output", (row[7] for row in lookups if row[5]))
+    report("lookup_handoff", (row[8] for row in lookups if row[5] and row[2] > row[8]))
+
+    # Walk backwards through just the longest slot wait. Each prior output
+    # is at the end of its hold. Clip the oldest interval to the wait and
+    # never bridge a missing predecessor. Durations have microsecond precision.
+    index = max(range(len(lookups)), key=lambda i: lookups[i][2])
+    remaining = slot = lookups[index][2]
+    work = output = gaps = 0
+    for i in range(index, -1, -1):
+        valid, held, emit, gap = lookups[i][5:]
+        if not valid or not remaining:
+            break
+        if remaining <= gap:
+            # A wait that starts in an idle interval proves no handoff.
+            break
+        gaps += gap
+        overlap = min(remaining - gap, held)
+        output += min(emit, overlap)
+        work += max(0, overlap - emit)
+        remaining -= gap + overlap
+    print(f"slowest_slot_us={slot} prior_work_us={work} prior_output_us={output} "
+          f"between_holds_us={gaps} unobserved_us={remaining}")
+
+
 def lookup_summary(lookups):
     # Do not associate rows with a particular client. Authenticated and
     # rejected requests can both reach the initial agent directory lookup.
@@ -125,9 +163,11 @@ def lookup_summary(lookups):
         return
     for column, name in enumerate(("lookup_slot_wait", "lookup_prepare", "lookup_worker_start"), 2):
         report(name, (row[column] for row in lookups))
-    wait, auth, slot, prepare, worker = max(lookups, key=lambda row: row[0])
+    wait, auth, slot, prepare, worker = max(lookups, key=lambda row: row[0])[:5]
     print(f"slowest_lookup_wait_us={wait} slot_us={slot} prepare_us={prepare} "
           f"worker_start_us={worker} agent_lookup_us={auth}")
+    if len(lookups[0]) == 9:
+        guard_summary(lookups)
 
 
 def summarize(stream, expected, *, require_connections=False):

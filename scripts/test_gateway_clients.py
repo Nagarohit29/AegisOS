@@ -399,6 +399,50 @@ class SoakTimings(unittest.TestCase):
             self.assertEqual(self.check_logs(2), 1)
         self.assertNotIn("private", self.output.getvalue())
 
+    def test_guard_report_splits_the_same_wait_across_multiple_prior_owners(self):
+        # Last waiter saw a 10 us gap, a 40 us hold including 30 us of
+        # output, a 5 us gap, then only the final 15 us of the first hold.
+        self.broker *= 3
+        self.gateway *= 3
+        for wait, guard in ((0, b"0 0 0 0"), (3, b"1 100 20 5"), (70, b"1 40 30 10")):
+            self.gateway += (f"soak_lookup_us={wait} 2\nsoak_lookup_split_us={wait} 0 0\n"
+                             "soak_lookup_guard_us=").encode() + guard + b"\n"
+        self.assertEqual(self.check_logs(3), 0)
+        report = self.output.getvalue()
+        self.assertIn("soak_timing=lookup_hold samples=2 p50_ms=0.100", report)
+        self.assertIn("soak_timing=lookup_output samples=2 p50_ms=0.030", report)
+        self.assertIn("soak_timing=lookup_handoff samples=1 p50_ms=0.010", report)
+        self.assertIn("slowest_slot_us=70 prior_work_us=10 prior_output_us=45 "
+                      "between_holds_us=15 unobserved_us=0", report)
+
+    def test_missing_predecessor_cannot_be_treated_as_a_completed_hold(self):
+        self.gateway += (b"soak_lookup_us=50 3\nsoak_lookup_split_us=50 0 0\n"
+                         b"soak_lookup_guard_us=0 0 0 0\n")
+        self.assertEqual(self.check_logs(), 0)
+        report = self.output.getvalue()
+        self.assertIn("unobserved_us=50", report)
+        self.assertNotIn("soak_timing=lookup_hold ", report)
+
+    def test_guard_report_rejects_bad_records_and_never_discloses_input(self):
+        original = self.gateway
+        base = b"soak_lookup_us=10 4\n"
+        split = b"soak_lookup_split_us=10 0 0\n"
+        guard = b"soak_lookup_guard_us=0 0 0 0\n"
+        for bad in (guard, base + guard, base + guard + split, base + split + guard * 2,
+                    base + split + b"soak_lookup_guard_us=1 private 0 0\n",
+                    base + split + b"soak_lookup_guard_us=0 5 3 1\n",
+                    base + split + b"soak_lookup_guard_us=1 7 8 0\n",
+                    base + split + b"soak_lookup_guard_us=2 9 8 0\n"):
+            with self.subTest(bad=bad):
+                self.gateway = original + bad
+                self.assertEqual(self.check_logs(), 1)
+        self.broker *= 2
+        self.gateway = (original + base + split) * 2 + guard
+        self.assertEqual(self.check_logs(2), 1)
+        self.gateway = (original + base + split + guard) + original + base + split
+        self.assertEqual(self.check_logs(2), 1)
+        self.assertNotIn("private", self.output.getvalue())
+
     def test_service_report_separates_dispatch_from_waiting(self):
         sample = (b"gateway_client_us=1234 100 200 30000 31000 200 0\n"
                   b"gateway_connection_us=1234 30000 1000 28500 200 0\n")

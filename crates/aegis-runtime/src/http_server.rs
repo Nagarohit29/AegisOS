@@ -40,9 +40,16 @@ const MAX_REQUESTS_PER_WINDOW: u16 = 60;
 const MAX_GLOBAL_REQUESTS_PER_WINDOW: u16 = 600;
 pub const DEFAULT_LOCAL_PORT: u16 = 37_651;
 
+#[cfg(feature = "soak-timings")]
+mod lookup_timing;
+#[cfg(feature = "soak-timings")]
+type LookupState = Option<lookup_timing::Release>;
+#[cfg(not(feature = "soak-timings"))]
+type LookupState = ();
+
 #[derive(Clone)]
 struct GatewaySession {
-    lookup: Arc<tokio::sync::Mutex<()>>,
+    lookup: Arc<tokio::sync::Mutex<LookupState>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     sid: String,
     session_id: u32,
@@ -531,7 +538,7 @@ fn dispatch_read(
 async fn authenticate_for_admission(
     directory: &Path,
     token: &str,
-    lookup: &Arc<tokio::sync::Mutex<()>>,
+    lookup: &Arc<tokio::sync::Mutex<LookupState>>,
     deadline: Instant,
 ) -> Result<String, (StatusCode, &'static str)> {
     let expired = (StatusCode::REQUEST_TIMEOUT, "request_timeout");
@@ -540,7 +547,9 @@ async fn authenticate_for_admission(
     let result = timeout_at(deadline.into(), async {
         let slot = Arc::clone(lookup).lock_owned().await;
         #[cfg(feature = "soak-timings")]
-        let acquired = Instant::now();
+        let mut slot = slot;
+        #[cfg(feature = "soak-timings")]
+        let timing = lookup_timing::Timing::acquire(queued, &mut slot);
         if Instant::now() >= deadline {
             return Err(expired);
         }
@@ -557,22 +566,7 @@ async fn authenticate_for_admission(
             let started = Instant::now();
             let result = authenticate(&directory, &token).map(|(_, id)| id);
             #[cfg(feature = "soak-timings")]
-            {
-                use std::io::Write;
-                let auth = started.elapsed().as_micros();
-                // Subtract cumulative microseconds so the parts add up even
-                // when an interval crosses a rounding boundary. Keep the
-                // original row for older readers and emit both together.
-                let wait = started.saturating_duration_since(queued).as_micros();
-                let slot_wait = acquired.saturating_duration_since(queued).as_micros();
-                let submit = submitted.saturating_duration_since(queued).as_micros();
-                let _ = writeln!(
-                    io::stdout(),
-                    "soak_lookup_us={wait} {auth}\nsoak_lookup_split_us={slot_wait} {} {}",
-                    submit.saturating_sub(slot_wait),
-                    wait.saturating_sub(submit),
-                );
-            }
+            timing.finish(_slot, submitted, started, io::stdout());
             result
         })
         .await
