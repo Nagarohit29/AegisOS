@@ -1,5 +1,4 @@
-//! Numeric diagnostics only. Keep the original single output write under
-//! the guard. Its duration is available to the next owner, never this one.
+//! Numeric diagnostics only. The next owner reports the preceding write.
 use super::LookupState;
 use std::io::Write;
 use std::time::Instant;
@@ -53,13 +52,14 @@ impl Timing {
             None => (0, 0, 0, 0),
         };
         let emitting = Instant::now();
-        let written = writeln!(
-            out,
-            "soak_lookup_us={wait} {auth}\nsoak_lookup_split_us={slot_wait} {} {}\nsoak_lookup_guard_us={valid} {held} {output} {gap}",
+        // Formatting directly into line-buffered stdout can flush once per
+        // line while the slot is held. Submit the same three rows together.
+        let rows = format!(
+            "soak_lookup_us={wait} {auth}\nsoak_lookup_split_us={slot_wait} {} {}\nsoak_lookup_guard_us={valid} {held} {output} {gap}\n",
             submit.saturating_sub(slot_wait),
             wait.saturating_sub(submit),
         );
-        if written.is_ok() {
+        if out.write_all(rows.as_bytes()).is_ok() {
             let at = Instant::now();
             *slot = Some(Release {
                 at,
@@ -77,6 +77,50 @@ mod tests {
     use std::io;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct Captured {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_lookup_reaches_a_line_buffered_sink_in_one_write() {
+        let mut out = io::LineWriter::new(Captured::default());
+        let mut slot = Arc::new(tokio::sync::Mutex::new(None))
+            .try_lock_owned()
+            .unwrap();
+        let timing = Timing::acquire(Instant::now(), &mut slot);
+        timing.finish(slot, Instant::now(), Instant::now(), &mut out);
+        let trace = std::str::from_utf8(&out.get_ref().bytes).unwrap();
+        assert!(trace.starts_with("soak_lookup_us="));
+        assert!(trace.contains("\nsoak_lookup_split_us="));
+        assert!(trace.ends_with("\nsoak_lookup_guard_us=0 0 0 0\n"));
+        assert_eq!(trace.lines().count(), 3);
+        assert_eq!(out.get_ref().writes, 1);
+    }
+
+    #[test]
+    fn incomplete_output_releases_the_slot_without_inventing_a_measurement() {
+        let lookup = Arc::new(tokio::sync::Mutex::new(None));
+        let mut slot = lookup.clone().try_lock_owned().unwrap();
+        let timing = Timing::acquire(Instant::now(), &mut slot);
+        let mut short = [0u8; 8];
+        timing.finish(slot, Instant::now(), Instant::now(), &mut short[..]);
+        assert_eq!(&short, b"soak_loo");
+        assert!(lookup.try_lock().unwrap().is_none());
+    }
 
     struct PausedOutput {
         entered: Option<mpsc::Sender<Instant>>,
